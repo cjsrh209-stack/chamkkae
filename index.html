@@ -3885,7 +3885,7 @@ const SurveyRunner = ({
 };
 const CLASSPLAY_FIREBASE_CONFIG = null;
 const CP_STUDENT_APP = true;
-const APP_VERSION = 93;
+const APP_VERSION = 94;
 const STUDENT_CFG_KEY = 'cp_student_cfg_v1';
 const FB_CFG_KEY = 'cp_fb_config_v1';
 const PUBLIC_URL_KEY = 'cp_public_url_v1';
@@ -3981,6 +3981,10 @@ const fbEncode = o => {
   const out = {};
   Object.keys(o || {}).forEach(k => {
     const v = o[k];
+    if (k === '_u' || k === '_o') {
+      out[k] = v;
+      return;
+    }
     if (v !== null && typeof v === 'object' && !fbIsPlain(v)) {
       out[k] = v;
       return;
@@ -4023,10 +4027,11 @@ const fbWrapSnap = s => {
 };
 const DEVICE_ID = (() => {
   try {
-    let v = localStorage.getItem('cp_device_id_v1');
+    const dk = CP_STUDENT_APP ? 'cp_device_id_s1' : 'cp_device_id_v1';
+    let v = localStorage.getItem(dk);
     if (!v) {
       v = 'd' + nowMs().toString(36) + Math.random().toString(36).slice(2, 8);
-      localStorage.setItem('cp_device_id_v1', v);
+      localStorage.setItem(dk, v);
     }
     return v;
   } catch (e) {
@@ -4202,6 +4207,87 @@ const mergeHeavySnap = (snap, runs) => {
     }
   };
 };
+// 94판: 방을 만든 교사 기기(와 교사 코드로 연결한 기기)만 방 기록을 바꿔요. 학생 기기는 자기 기록에 자기 표시(_u)를 남겨요.
+// 서버 보안 규칙(안내 화면의 규칙)과 짝을 이뤄요. 규칙을 바꾸기 전에도 그대로 동작해요.
+const CP_AUTH = {
+  uid: '',
+  role: '',
+  ownSid: '',
+  owned: {},
+  keys: {},
+  deniedAt: 0
+};
+const cpRoomOfPath = p => {
+  const s = String(p || '');
+  let m = /\/classroom_(?:rooms|runs)\/([A-Za-z0-9]+)$/.exec(s);
+  if (m) return m[1].toUpperCase();
+  m = /\/room_([A-Za-z0-9]+)_(?:students|likes|attendance|teachers)\/[^/]+$/.exec(s);
+  return m ? m[1].toUpperCase() : '';
+};
+const cpDataBase = p => String(p || '').replace(/\/public\/data\/.*$/, '/public/data');
+const cpEnsureOwner = (raw, ref, code) => {
+  if (!code || !CP_AUTH.uid || !ref) return Promise.resolve(false);
+  const ck = code + '|' + CP_AUTH.uid;
+  const hit = CP_AUTH.owned[ck];
+  if (hit === 'no') return Promise.resolve(false);
+  if (hit) return hit;
+  const p = (async () => {
+    try {
+      await raw.setDoc(raw.doc(ref.firestore, cpDataBase(ref.path) + '/room_' + code + '_teachers/own_' + CP_AUTH.uid), fbEncode({
+        _u: CP_AUTH.uid,
+        k: CP_AUTH.keys[code] || '',
+        t: nowMs()
+      }));
+      return true;
+    } catch (e) {
+      if (/permission-denied|insufficient permissions/i.test(String(e && (e.code || e.message) || ''))) CP_AUTH.owned[ck] = 'no';else delete CP_AUTH.owned[ck];
+      return false;
+    }
+  })();
+  CP_AUTH.owned[ck] = p;
+  return p;
+};
+const cpDenied = ref => {
+  const t = nowMs();
+  if (t - CP_AUTH.deniedAt < 8000) return;
+  CP_AUTH.deniedAt = t;
+  try {
+    window.dispatchEvent(new CustomEvent('cp-perm-denied', {
+      detail: {
+        path: String(ref && ref.path || ''),
+        role: CP_AUTH.role
+      }
+    }));
+  } catch (e) {}
+};
+const cpStamp = (ref, data) => {
+  if (!data || typeof data !== 'object' || !CP_AUTH.uid) return data;
+  const p = String(ref && ref.path || '');
+  if (/\/classroom_board_images\//.test(p)) return {
+    ...data,
+    _u: CP_AUTH.uid
+  };
+  if (CP_AUTH.role !== 'teacher' && CP_AUTH.ownSid) {
+    const m = /\/room_[A-Za-z0-9]+_(students|likes|attendance)\/([^/]+)$/.exec(p);
+    if (m && (m[2] === CP_AUTH.ownSid || m[1] === 'attendance' && m[2].startsWith(CP_AUTH.ownSid + '_'))) return {
+      ...data,
+      _u: CP_AUTH.uid
+    };
+  }
+  return data;
+};
+const cpGuard = (raw, ref, fn) => {
+  const go = () => Promise.resolve().then(fn).catch(e => {
+    if (/permission-denied|insufficient permissions/i.test(String(e && (e.code || e.message) || ''))) cpDenied(ref);
+    throw e;
+  });
+  const p = String(ref && ref.path || '');
+  if (CP_AUTH.role === 'teacher' && !/\/own_[^/]+$/.test(p)) {
+    const code = cpRoomOfPath(p);
+    if (code) return cpEnsureOwner(raw, ref, code).then(go);
+  }
+  return go();
+};
 const fbWrapSdk = raw => {
   if (!raw || raw.__cpWrapped) return raw;
   const writeRoom = async (ref, data, opt, kind) => {
@@ -4215,16 +4301,26 @@ const fbWrapSdk = raw => {
     }), {
       merge: true
     });
-    const enc = fbEncode(withRoomRev(ref, room));
+    const enc = fbEncode(withRoomRev(ref, room && typeof room === 'object' ? {
+      ...room,
+      _o: CP_AUTH.uid || 'owner'
+    } : room));
     if (kind === 'update') return raw.updateDoc(ref, enc);
     return opt ? raw.setDoc(ref, enc, opt) : raw.setDoc(ref, enc);
   };
   return {
     ...raw,
     __cpWrapped: true,
-    setDoc: (ref, data, opt) => isRoomDocRef(ref) ? writeRoom(ref, data, opt, 'set') : opt ? raw.setDoc(ref, fbEncode(withRoomRev(ref, data)), opt) : raw.setDoc(ref, fbEncode(withRoomRev(ref, data))),
-    updateDoc: (ref, data) => isRoomDocRef(ref) ? writeRoom(ref, data, null, 'update') : raw.updateDoc(ref, fbEncode(withRoomRev(ref, data))),
-    deleteDoc: async ref => {
+    cpClaim: (ref, code) => cpEnsureOwner(raw, ref, code),
+    setDoc: (ref, data0, opt) => {
+      const data = cpStamp(ref, data0);
+      return cpGuard(raw, ref, () => isRoomDocRef(ref) ? writeRoom(ref, data, opt, 'set') : opt ? raw.setDoc(ref, fbEncode(withRoomRev(ref, data)), opt) : raw.setDoc(ref, fbEncode(withRoomRev(ref, data))));
+    },
+    updateDoc: (ref, data0) => {
+      const data = cpStamp(ref, data0);
+      return cpGuard(raw, ref, () => isRoomDocRef(ref) ? writeRoom(ref, data, null, 'update') : raw.updateDoc(ref, fbEncode(withRoomRev(ref, data))));
+    },
+    deleteDoc: ref => cpGuard(raw, ref, async () => {
       const r = await raw.deleteDoc(ref);
       if (isRoomDocRef(ref)) {
         try {
@@ -4232,7 +4328,7 @@ const fbWrapSdk = raw => {
         } catch (e) {}
       }
       return r;
-    },
+    }),
     getDoc: async ref => {
       const s0 = fbWrapSnap(await raw.getDoc(ref));
       if (!isRoomDocRef(ref) || !CP_HEAVY.want) return s0;
@@ -5470,11 +5566,40 @@ const quizResponseGroups = (content, students) => {
     none
   };
 };
-// ── 93판: 출석부함 ─────────────────────────────────────────────
+// ── 94판: 출석부함 ─────────────────────────────────────────────
 // 학생이 수업방에 들어오면 학생 기기가 room_{방코드}_attendance 에 입장 날짜·시각을 한 줄 남긴다.
 // 교사용은 그 기록과 접속 학생 목록을 이 기기(IndexedDB)의 출석부함에 모은다 (수업방 = 수업 한 번, 방의 학년·학급 = 학급).
 // 교사 메모는 학생 개인 정보라 서버(누구나 읽을 수 있는 경로)에 올리지 않고 이 기기에만 저장한다.
 const CP_SCHEDULE_URL = 'https://cjsrh209-stack.github.io/momzzang/?view=progress';
+// 94판: 이 브라우저에서 교사로 연 방 목록 (같은 주소의 학생 화면이 교사 사본을 지우거나 덮지 않게)
+const CP_TROOMS_KEY = 'cp_teacher_rooms_v1';
+const cpTeacherRooms = () => {
+  try {
+    const o0 = JSON.parse(localStorage.getItem(CP_TROOMS_KEY) || '{}');
+    const o = o0 && typeof o0 === 'object' ? o0 : {};
+    try {
+      const ts = JSON.parse(localStorage.getItem('cp_teacher_session_v1') || 'null');
+      const rc = ts && String(ts.roomCode || '').toUpperCase();
+      if (rc && !o[rc]) o[rc] = 1;
+    } catch (e) {}
+    return o;
+  } catch (e) {
+    return {};
+  }
+};
+const cpMarkTeacherRoom = code => {
+  if (!code) return;
+  try {
+    const o = cpTeacherRooms();
+    const now = Date['now']();
+    if (o[code] && now - Number(o[code]) < 6 * 3600 * 1000) return;
+    o[code] = now;
+    Object.keys(o).forEach(k => {
+      if (now - Number(o[k] || 0) > 180 * 24 * 3600 * 1000) delete o[k];
+    });
+    localStorage.setItem(CP_TROOMS_KEY, JSON.stringify(o));
+  } catch (e) {}
+};
 // 91판: 학생 기기에 쌓이는 지난 수업방 사본(cp_room_·cp_students_)은 하루가 지나면 지운다 (지금 방은 그대로)
 const attPruneRoomCopies = keep => {
   try {
@@ -5490,10 +5615,11 @@ const attPruneRoomCopies = keep => {
       [keep]: now
     };
     const drop = [];
+    const tRooms = cpTeacherRooms();
     for (let i = 0; i < localStorage.length; i++) {
       const k = localStorage.key(i);
       const m = k && /^cp_(?:room|students)_(.+)$/.exec(k);
-      if (!m || m[1] === keep || m[1] === 'seen_v1') continue;
+      if (!m || m[1] === keep || m[1] === 'seen_v1' || tRooms[m[1]]) continue;
       const seen = Number(idx[m[1]]) || 0;
       if (!seen) next[m[1]] = now;else if (now - seen > 24 * 3600 * 1000) drop.push(k);else next[m[1]] = seen;
     }
@@ -5521,6 +5647,7 @@ const attStuCacheWrite = (room, map) => {
     clearTimeout(c.timer);
     c.timer = null;
   }
+  if (cpTeacherRooms()[room]) return;
   c.room = room;
   c.map = map;
   if (c.timer) return;
@@ -6088,7 +6215,7 @@ const attStudentEntry = (sdk, db, appId, room, sid, name, info) => {
       grade: String(i.grade || ''),
       classNum: String(i.classNum || ''),
       cid: String(i.cid || ''),
-      v: 93
+      v: 94
     };
     const ref = sdk.doc(db, 'artifacts', appId, 'public', 'data', `room_${room}_attendance`, `${sid}_${at}`);
     Promise.resolve(sdk.setDoc(ref, rec)).then(() => {
@@ -10421,7 +10548,16 @@ function App() {
       if (config.apiKey && config.apiKey !== "demo-key") {
         setFbState('connecting');
         try {
-          const fbApp = sdk.initializeApp(config);
+          const cpStuIdent = CP_STUDENT_APP || (() => {
+            try {
+              const p = new URLSearchParams(window.location.search);
+              const m = p.get('mode');
+              return m === 'student' || !m && !!p.get('r') || m === 'board' && p.get('role') !== 'teacher';
+            } catch (e) {
+              return false;
+            }
+          })();
+          const fbApp = cpStuIdent ? sdk.initializeApp(config, 'cp-stu') : sdk.initializeApp(config);
           const fbAuth = sdk.getAuth(fbApp);
           const fbDb = sdk.getFirestore(fbApp);
           firebaseRef.current = {
@@ -10533,7 +10669,7 @@ function App() {
       "data-newver-banner": v,
       role: "status",
       className: "fixed bottom-0 inset-x-0 z-[400] flex flex-wrap items-center justify-center gap-2 px-3 py-2 bg-sky-600 text-white text-xs sm:text-sm font-black shadow"
-    }, React.createElement("span", null, "🔄 이 수업방은 새 판(", v, "판)으로 열려 있어요. 이 화면은 ", APP_VERSION, "판이라 새로 고쳐 주세요."), React.createElement("button", {
+    }, React.createElement("span", null, "🔄 이 수업방은 더 새로운 참깨놀이로 열려 있어요. 이 화면을 새로 고쳐 주세요."), React.createElement("button", {
       type: "button",
       "data-newver-reload": "1",
       onClick: () => {
@@ -10859,6 +10995,20 @@ function App() {
   }, [viewMode]);
   const [boardTabOpenedQ, setBoardTabOpenedQ] = useState('');
   const fbOwnKey = viewMode === 'student' ? isStudentLoggedIn ? studentNumber.trim() : '' : fbBoardTabSid;
+  CP_AUTH.uid = user && user.uid || '';
+  CP_AUTH.role = viewMode === 'student' || viewMode === 'board' && fbBoardTabSid ? 'student' : 'teacher';
+  if (fbOwnKey) CP_AUTH.ownSid = fbOwnKey;else if (CP_AUTH.role === 'teacher') CP_AUTH.ownSid = '';
+  useEffect(() => {
+    const on = ev => {
+      const d = ev && ev.detail || {};
+      if (d.role === 'student') showToast('이 학번은 다른 기기에서 먼저 들어와 있어요. 선생님께 [🔓 기기 바꾸기]를 부탁한 뒤 다시 들어와 주세요.', 'error');else showToast('이 기기는 이 방의 교사 기기로 연결되지 않아 바꿀 수 없어요. 방을 연 기기의 [📱 교사 기기] 코드로 연결해 주세요.', 'error');
+    };
+    window.addEventListener('cp-perm-denied', on);
+    return () => window.removeEventListener('cp-perm-denied', on);
+  }, []);
+  useEffect(() => {
+    if (viewMode === 'teacher' && roomCode && roomCode.length > 3) cpMarkTeacherRoom(roomCode.trim().toUpperCase());
+  }, [viewMode, roomCode]);
   const fbIsBoardRoom = !!(roomData && roomData.gameType === 'board');
   const fbBoardQuery = fbIsBoardRoom && fbOwnKey && (viewMode === 'board' || viewMode === 'student' && boardTabOpenedQ !== String(roomData.questionId || '')) ? String(roomData.questionId || '') : '';
   const fbIsBingoRoom = viewMode === 'student' && !!(roomData && roomData.gameType === 'bingo_game');
@@ -11038,7 +11188,27 @@ function App() {
       const d = ds && ds.exists() ? ds.data() || {} : {};
       const sh = {};
       Object.keys(d).forEach(k => {
-        if (k.startsWith('s_') && d[k] && typeof d[k] === 'object') sh[k.slice(2)] = d[k];
+        const e = d[k];
+        if (!k.startsWith('s_') || !e || typeof e !== 'object') return;
+        const id = String(e.sid || k.slice(2));
+        const old = sh[id];
+        if (!old) {
+          sh[id] = e;
+          return;
+        }
+        const byW = {};
+        [...(Array.isArray(old.m) ? old.m : []), ...(Array.isArray(e.m) ? e.m : [])].forEach(x => {
+          if (x && x.w && (!byW[x.w] || Number(x.t) < Number(byW[x.w].t))) byW[x.w] = x;
+        });
+        const d1 = Number(old.d) || 0,
+          d2 = Number(e.d) || 0;
+        const useE = d2 && (!d1 || d2 < d1);
+        sh[id] = {
+          ...old,
+          m: Object.values(byW).sort((a, b) => a.t - b.t),
+          d: useE ? d2 : d1,
+          c: useE ? e.c : old.c
+        };
       });
       pend = {
         qid,
@@ -13649,6 +13819,7 @@ function App() {
     const cleanRoom = roomCode.trim().toUpperCase();
     const cleanStudentId = studentNumber.trim();
     const cleanName = studentName.trim();
+    if (/^\d{5}$/.test(cleanStudentId)) CP_AUTH.ownSid = cleanStudentId;
     if (!cleanRoom || cleanRoom.length < 4) {
       showToast('올바른 방 코드를 입력해주세요.', 'error');
       return;
@@ -13788,6 +13959,7 @@ function App() {
       });
       showToast(`${cleanStudentId} ${cleanName} 학생, 환영합니다!`, 'success');
     } catch (err) {
+      if (/permission-denied|insufficient permissions/i.test(String(err && (err.code || err.message) || ''))) return;
       console.error('Student login error:', err);
       showToast('입장 처리 중 오류가 발생했습니다.', 'error');
     }
@@ -14317,7 +14489,8 @@ function App() {
         if (rec.bingoQid && shSig !== bingoShSigRef.current && (shM.length || rec.bingoDoneAt || bingoShSigRef.current.startsWith(shPre))) {
           await sdk.setDoc(sdk.doc(db, 'artifacts', appId, 'public', 'data', 'classroom_bingo', cpBingoDocId(String(roomCode).trim().toUpperCase(), rec.bingoQid)), {
             qid: rec.bingoQid,
-            ['s_' + cleanId]: {
+            ['s_' + (CP_AUTH.uid || cleanId)]: {
+              sid: cleanId,
               n: studentName || cleanId,
               m: shM,
               d: Number(rec.bingoDoneAt) || 0,
@@ -15289,8 +15462,10 @@ function App() {
     const d = teachDocRef('key', code);
     if (!d || keyWrittenRef.current === code + ':' + k) return;
     keyWrittenRef.current = code + ':' + k;
+    CP_AUTH.keys[code] = k;
     d.sdk.setDoc(d.ref, {
       h: teacherKeyHash(code, k),
+      k,
       t: nowMs()
     }).catch(err => {
       keyWrittenRef.current = '';
@@ -15395,15 +15570,31 @@ function App() {
     }
     setTdevBusy(true);
     try {
-      const kSnap = await sdk.getDoc(sdk.doc(db, 'artifacts', appId, 'public', 'data', `room_${code}_teachers`, 'key'));
-      if (!kSnap.exists()) {
+      // 94판: 새 보안 규칙에서는 교사 기기만 열쇠 문서를 읽어요. 읽히면 예전처럼 먼저 확인하고, 서버가 코드를 확인해 이 기기를 교사 기기로 올려요
+      let kd = null,
+        kMissing = false;
+      try {
+        const kSnap = await sdk.getDoc(sdk.doc(db, 'artifacts', appId, 'public', 'data', `room_${code}_teachers`, 'key'));
+        if (!kSnap.exists()) kMissing = true;else kd = kSnap.data() || {};
+      } catch (e) {
+        kd = null;
+      }
+      if (kMissing) {
         fail('이 방은 아직 교사 기기 연결을 켜지 않았어요. 방을 연 기기에서 [📱 교사 기기]를 먼저 열어 주세요.');
         return false;
       }
-      const kd = kSnap.data() || {};
-      if (kd.h !== teacherKeyHash(code, key)) {
+      if (kd && kd.h !== teacherKeyHash(code, key)) {
         fail('교사 코드가 맞지 않아요. 방을 연 기기의 [📱 교사 기기]에 보이는 코드나 QR코드로 다시 들어와 주세요.');
         return false;
+      }
+      CP_AUTH.keys[code] = key;
+      delete CP_AUTH.owned[code + '|' + CP_AUTH.uid];
+      if (sdk.cpClaim) {
+        const ok = await sdk.cpClaim(sdk.doc(db, 'artifacts', appId, 'public', 'data', 'classroom_rooms', code), code);
+        if (!ok) {
+          fail('교사 코드가 맞지 않거나, 방을 연 기기에서 [📱 교사 기기]를 다시 열어야 해요. 방을 연 기기에 보이는 코드나 QR코드로 다시 들어와 주세요.');
+          return false;
+        }
       }
       const rSnap = await sdk.getDoc(sdk.doc(db, 'artifacts', appId, 'public', 'data', 'classroom_rooms', code));
       if (!rSnap.exists()) {
@@ -15521,6 +15712,21 @@ function App() {
     };
     writeDev();
     const col = sdk.collection(db, 'artifacts', appId, 'public', 'data', `room_${code}_teachers`);
+    // 94판: 이 기기가 이 방의 교사 기기로 올라간 뒤에 교사 문서들을 받아요 (새 보안 규칙)
+    let tdUnsub = null,
+      tdDead = false;
+    const tdStart = () => {
+      if (tdDead) return;
+      tdUnsub = tdListen();
+    };
+    if (sdk.cpClaim) sdk.cpClaim(col, code).then(tdStart);else Promise.resolve().then(tdStart);
+    return () => {
+      tdDead = true;
+      if (tdUnsub) try {
+        tdUnsub();
+      } catch (e) {}
+    };
+    function tdListen() {
     return sdk.onSnapshot(col, snap => {
       const devs = [];
       let host = null,
@@ -15558,6 +15764,7 @@ function App() {
       console.warn('Teacher devices snapshot error:', err && (err.code || err.message));
       bumpFbRetry(fbErrWhy(err));
     });
+    }
   }, [viewMode, roomCode, fbState, user, fbRetry]);
   const workJson = JSON.stringify(workPayload());
   useEffect(() => {
@@ -16491,7 +16698,13 @@ function App() {
       }, on ? '🟢 접속 중' : '⚪ 화면 꺼짐'), ok && React.createElement("span", {
         "data-conn-ok": "1",
         className: "ml-1 text-sky-700"
-      }, "✓")));
+      }, "✓"), !st.sim && fbState === 'on' && React.createElement("button", {
+        type: "button",
+        "data-stu-release": sid,
+        title: "학생이 휴대폰을 바꾸거나 다른 기기로 다시 들어와야 할 때 눌러요",
+        onClick: () => releaseStudentDevice(sid, st.name),
+        className: "ml-2 px-2 py-0.5 rounded-lg bg-slate-100 hover:bg-slate-200 text-slate-600 text-[11px] font-extrabold"
+      }, "🔓 기기 바꾸기")));
     }))), !list.some(st => st && !st.sim) && React.createElement("section", {
       "data-practice": "1",
       className: "rounded-2xl border border-dashed border-amber-300 bg-amber-50/60 p-3 flex flex-wrap items-center justify-between gap-2"
@@ -19681,6 +19894,30 @@ function App() {
     }
     setShowQrModal(true);
   };
+  const releaseStudentDevice = async (sid, name) => {
+    const sdk = window.FirebaseSDK;
+    const {
+      db,
+      isDemo
+    } = firebaseRef.current || {};
+    if (!user || isDemo || !sdk || !db || !roomCode) return;
+    const code = String(roomCode).trim().toUpperCase();
+    try {
+      await sdk.setDoc(sdk.doc(db, 'artifacts', appId, 'public', 'data', `room_${code}_students`, String(sid)), {
+        _u: ''
+      }, {
+        merge: true
+      });
+      await sdk.setDoc(sdk.doc(db, 'artifacts', appId, 'public', 'data', `room_${code}_likes`, String(sid)), {
+        _u: ''
+      }, {
+        merge: true
+      });
+      showToast(`${sid} ${name || ''} 학생이 다른 기기로 다시 들어올 수 있어요.`, 'success');
+    } catch (err) {
+      showToast('기기 바꾸기를 하지 못했어요. 인터넷 연결을 확인해 주세요.', 'error');
+    }
+  };
   const openStudentPreview = () => {
     if (!roomCode) {
       showToast('먼저 [🆕 새방 개설]을 눌러 수업방을 만들어 주세요.', 'error');
@@ -20793,10 +21030,48 @@ function App() {
     }, 700);
   };
   const FIRESTORE_RULES_TEXT = `rules_version = '2';
+// 참깨놀이 94판 규칙: 방 기록은 방을 연 교사 기기만, 학생은 자기 기록만 바꿔요
 service cloud.firestore {
   match /databases/{database}/documents {
-    match /artifacts/{appId}/public/data/{document=**} {
-      allow read, write: if request.auth != null;
+    match /artifacts/{appId}/public/data/{col}/{docId} {
+      function signedIn() { return request.auth != null; }
+      function base() { return '/databases/' + database + '/documents/artifacts/' + appId + '/public/data/'; }
+      function teacherOf(code) { return signedIn() && exists(path(base() + 'room_' + code + '_teachers/own_' + request.auth.uid)); }
+      function code() { return col.split('_')[1]; }
+      function isRoomCol(kind) { return col.matches('room_[A-Za-z0-9]+_' + kind); }
+      function stamped() { return signedIn() && request.resource.data.get('_u', '') == request.auth.uid; }
+      function freeOrMine() { return resource.data.get('_u', '') in ['', request.auth.uid]; }
+      function roomPath(c) { return path(base() + 'classroom_rooms/' + c); }
+      function keyPath(c) { return path(base() + 'room_' + c + '_teachers/key'); }
+      function keyOk(c) { return exists(keyPath(c)) && request.resource.data.get('k', 'x') == get(keyPath(c)).data.get('k', 'y'); }
+      function canClaim(c) { return !exists(roomPath(c)) || !('_o' in get(roomPath(c)).data) || keyOk(c); }
+
+      allow get: if signedIn() && col != 'cp_clock' && !isRoomCol('teachers');
+      allow list: if signedIn() && col != 'cp_attsync' && col != 'cp_clock' && !isRoomCol('teachers');
+
+      allow create, update: if col == 'classroom_rooms' && teacherOf(docId) && request.resource.data.get('_o', '') != '';
+      allow delete: if col == 'classroom_rooms' && teacherOf(docId);
+      allow write: if col == 'classroom_runs' && teacherOf(docId);
+
+      allow get: if isRoomCol('teachers') && (docId == 'own_' + request.auth.uid || teacherOf(code()));
+      allow list: if isRoomCol('teachers') && teacherOf(code());
+      allow create: if isRoomCol('teachers') && docId == 'own_' + request.auth.uid && stamped() && canClaim(code());
+      allow update: if isRoomCol('teachers') && docId == 'own_' + request.auth.uid && stamped() && resource.data.get('_u', '') == request.auth.uid;
+      allow write: if isRoomCol('teachers') && !docId.matches('own_.*') && teacherOf(code());
+      allow delete: if isRoomCol('teachers') && teacherOf(code());
+
+      allow create: if (isRoomCol('students') || isRoomCol('likes') || isRoomCol('attendance')) && (stamped() || teacherOf(code()));
+      allow update: if (isRoomCol('students') || isRoomCol('likes')) && ((stamped() && freeOrMine()) || teacherOf(code()));
+      allow update, delete: if (isRoomCol('students') || isRoomCol('likes') || isRoomCol('attendance')) && teacherOf(code());
+
+      allow create: if col == 'classroom_bingo' && signedIn() && request.resource.data.keys().hasOnly(['qid', 's_' + request.auth.uid]);
+      allow update: if col == 'classroom_bingo' && signedIn() && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['qid', 's_' + request.auth.uid]);
+
+      allow create: if col == 'classroom_board_images' && stamped();
+      allow update, delete: if col == 'classroom_board_images' && signedIn() && resource.data.get('_u', '') == request.auth.uid;
+
+      allow read, write: if col == 'cp_clock' && signedIn() && docId == request.auth.uid;
+      allow create, update, delete: if col == 'cp_attsync' && signedIn();
     }
   }
 }`;
@@ -26008,9 +26283,9 @@ service cloud.firestore {
   const renderToast = () => React.createElement(React.Fragment, null, renderNetBanner(), renderNewVerBanner(), renderVersionBadge(), renderScreenJoinPopup(), renderToastBox());
   const renderVersionBadge = () => React.createElement("div", {
     "data-app-version": APP_VERSION,
-    title: `참깨놀이 ${CP_STUDENT_APP ? '학생용 ' : '교사용 '}${APP_VERSION}판`,
+    title: `동구샘과 참깨놀이 (${CP_STUDENT_APP ? '학생용' : '교사용'} ${APP_VERSION})`,
     className: "fixed left-1.5 bottom-1 z-[230] pointer-events-none select-none px-1.5 py-0.5 rounded-md bg-white/70 text-slate-500 text-[10px] font-bold leading-none tracking-tight"
-  }, CP_STUDENT_APP ? '학생용 ' : viewMode === 'teacher' ? '교사용 ' : '', APP_VERSION, "판");
+  }, "동구샘과 참깨놀이");
   const renderToastBox = () => {
     if (!toast) return null;
     const bgColors = {
