@@ -3885,7 +3885,7 @@ const SurveyRunner = ({
 };
 const CLASSPLAY_FIREBASE_CONFIG = null;
 const CP_STUDENT_APP = true;
-const APP_VERSION = 94;
+const APP_VERSION = 95;
 const STUDENT_CFG_KEY = 'cp_student_cfg_v1';
 const FB_CFG_KEY = 'cp_fb_config_v1';
 const PUBLIC_URL_KEY = 'cp_public_url_v1';
@@ -5566,7 +5566,7 @@ const quizResponseGroups = (content, students) => {
     none
   };
 };
-// ── 94판: 출석부함 ─────────────────────────────────────────────
+// ── 95판: 출석부함 ─────────────────────────────────────────────
 // 학생이 수업방에 들어오면 학생 기기가 room_{방코드}_attendance 에 입장 날짜·시각을 한 줄 남긴다.
 // 교사용은 그 기록과 접속 학생 목록을 이 기기(IndexedDB)의 출석부함에 모은다 (수업방 = 수업 한 번, 방의 학년·학급 = 학급).
 // 교사 메모는 학생 개인 정보라 서버(누구나 읽을 수 있는 경로)에 올리지 않고 이 기기에만 저장한다.
@@ -6215,7 +6215,7 @@ const attStudentEntry = (sdk, db, appId, room, sid, name, info) => {
       grade: String(i.grade || ''),
       classNum: String(i.classNum || ''),
       cid: String(i.cid || ''),
-      v: 94
+      v: 95
     };
     const ref = sdk.doc(db, 'artifacts', appId, 'public', 'data', `room_${room}_attendance`, `${sid}_${at}`);
     Promise.resolve(sdk.setDoc(ref, rec)).then(() => {
@@ -7295,6 +7295,158 @@ const attPatchRosterRow = (cid, sid, patch) => AttStore.update(b => {
     }
   };
 });
+// 95판: 한 명을 더하거나 빼거나 순번을 옮기면 같은 학급의 다른 학생 순번을 자동으로 밀고 당긴다.
+// 전출 학생도 자기 번호 자리를 차지하므로 함께 움직인다. 명단에서 뺀(×) 학생만 번호에서 빠진다.
+const attSeqNum = v => {
+  const n = parseInt(String(v === undefined || v === null ? '' : v), 10);
+  return Number.isFinite(n) && n > 0 ? n : 0;
+};
+const attRosterShift = (cur, lo, hi, delta, skip, t) => {
+  Object.keys(cur).forEach(k => {
+    const r = cur[k];
+    if (!r || r.gone || k === skip) return;
+    const n = attSeqNum(r.seq);
+    if (n && n >= lo && n <= hi) cur[k] = {
+      ...r,
+      seq: String(n + delta),
+      u: t
+    };
+  });
+};
+const attSeqTaken = (cur, n, skip) => Object.keys(cur).some(k => k !== skip && cur[k] && !cur[k].gone && attSeqNum(cur[k].seq) === n);
+const attRosterLiveMax = (cur, skip) => Object.keys(cur).reduce((m, k) => k === skip || !cur[k] || cur[k].gone ? m : Math.max(m, attSeqNum(cur[k].seq)), 0);
+const attRosterInsert = (cid, sid, row, seq) => {
+  let out = {
+    pos: 0,
+    shifted: false
+  };
+  AttStore.update(b => {
+    const t = nowMs();
+    const cur = {
+      ...((b.roster || {})[cid] || {})
+    };
+    const was = cur[sid] && !cur[sid].gone ? cur[sid] : null;
+    const from = was ? attSeqNum(was.seq) : 0;
+    if (from && !attSeqTaken(cur, from, sid)) attRosterShift(cur, from + 1, Infinity, -1, sid, t);
+    const max = attRosterLiveMax(cur, sid);
+    const pos = attSeqNum(seq) || max + 1;
+    const shifted = attSeqTaken(cur, pos, sid);
+    if (shifted) attRosterShift(cur, pos, Infinity, 1, sid, t);
+    cur[sid] = {
+      ...(was || {}),
+      ...row,
+      seq: String(pos),
+      gone: 0,
+      u: t
+    };
+    out = {
+      pos,
+      shifted
+    };
+    return {
+      ...b,
+      roster: {
+        ...(b.roster || {}),
+        [cid]: cur
+      }
+    };
+  });
+  return out;
+};
+const attRosterRemove = (cid, sid) => AttStore.update(b => {
+  const t = nowMs();
+  const cur = {
+    ...((b.roster || {})[cid] || {})
+  };
+  const r = cur[sid];
+  if (!r || r.gone) return b;
+  const n = attSeqNum(r.seq);
+  cur[sid] = {
+    ...r,
+    gone: 1,
+    seq: '',
+    u: t
+  };
+  if (n && !attSeqTaken(cur, n, sid)) attRosterShift(cur, n + 1, Infinity, -1, sid, t);
+  return {
+    ...b,
+    roster: {
+      ...(b.roster || {}),
+      [cid]: cur
+    }
+  };
+});
+const attRosterMove = (cid, sid, seq) => AttStore.update(b => {
+  const t = nowMs();
+  const cur = {
+    ...((b.roster || {})[cid] || {})
+  };
+  const r = cur[sid];
+  if (!r || r.gone) return b;
+  const from = attSeqNum(r.seq),
+    to = attSeqNum(seq);
+  if (from === to) return b;
+  const fromShared = from && attSeqTaken(cur, from, sid);
+  if (!to) {
+    if (from && !fromShared) attRosterShift(cur, from + 1, Infinity, -1, sid, t);
+  } else if (!from || fromShared) {
+    if (attSeqTaken(cur, to, sid)) attRosterShift(cur, to, Infinity, 1, sid, t);
+  } else if (to < from) attRosterShift(cur, to, from - 1, 1, sid, t);else attRosterShift(cur, from + 1, to, -1, sid, t);
+  cur[sid] = {
+    ...r,
+    seq: to ? String(to) : '',
+    u: t
+  };
+  return {
+    ...b,
+    roster: {
+      ...(b.roster || {}),
+      [cid]: cur
+    }
+  };
+});
+// 같은 순번이 둘 이상이거나 비어 있을 때: 지금 순서(순번, 같으면 학번) 그대로 1번부터 다시 매긴다
+const attRosterDupSeqs = rows => {
+  const c = {};
+  rows.forEach(r => {
+    const n = attSeqNum(r.seq);
+    if (n) c[n] = (c[n] || 0) + 1;
+  });
+  return Object.keys(c).filter(k => c[k] > 1).map(Number).sort((a, b) => a - b);
+};
+const attRosterRenumber = cid => {
+  let changed = 0;
+  AttStore.update(b => {
+    const t = nowMs();
+    const cur = {
+      ...((b.roster || {})[cid] || {})
+    };
+    const live = attSortRoster(Object.keys(cur).filter(k => cur[k] && !cur[k].gone).map(k => ({
+      sid: k,
+      seq: attSeqNum(cur[k].seq) || ''
+    })), 'seq');
+    live.forEach((x, i) => {
+      const v = String(i + 1);
+      if (String(cur[x.sid].seq || '') !== v) {
+        cur[x.sid] = {
+          ...cur[x.sid],
+          seq: v,
+          u: t
+        };
+        changed++;
+      }
+    });
+    if (!changed) return b;
+    return {
+      ...b,
+      roster: {
+        ...(b.roster || {}),
+        [cid]: cur
+      }
+    };
+  });
+  return changed;
+};
 const attRosterTemplate = () => attSaveCsv([['수업반', '순번', '학번', '이름', '역할'], ['', '1', '10101', '이한', '반장'], ['', '2', '10102', '김하늘', '배구부, 위탁'], ['', '3', '10103', '박바다', '기타: 방송부'], ['', '4', '10104', '최강', '전입']], '참깨놀이_명렬표_양식.csv');
 // 새방 개설 창 위쪽: 이번 학기 학급 버튼. 누르면 그 학급으로 바로 새 방을 연다.
 const ClassPicker = ({
@@ -9088,15 +9240,15 @@ const AttendanceBook = ({
       "data-att-add": "1",
       disabled: !re.addSid || !re.addName.trim(),
       onClick: () => {
-        const maxSeq = rosterRows.reduce((m, r) => Math.max(m, parseInt(r.seq, 10) || 0), 0);
-        attPatchRosterRow(gCid, re.addSid, {
-          n: re.addName.trim(),
-          seq: re.addSeq || String(maxSeq + 1),
+        // 95판: 끼운 자리 뒤 학생 순번은 하나씩 밀려요
+        const nm = re.addName.trim();
+        const res = attRosterInsert(gCid, re.addSid, {
+          n: nm,
           tags: [],
           etc: '',
-          out: 0,
-          gone: 0
-        });
+          out: 0
+        }, re.addSeq);
+        if (res.pos) toast(`${nm} 학생을 ${res.pos}번에 넣었어요.${res.shifted ? ' 뒤 학생들 순번은 하나씩 밀렸어요.' : ''}`, 'success');
         setRosterEdit({
           ...re,
           addSeq: '',
@@ -9105,7 +9257,21 @@ const AttendanceBook = ({
         });
       },
       className: "px-3 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-700 disabled:bg-slate-300 text-white text-xs font-extrabold"
-    }, "더하기")), renderSortBar('roster'), ce("div", {
+    }, "더하기")), (() => {
+      const dups = attRosterDupSeqs(rosterRows);
+      return dups.length ? ce("div", {
+        "data-att-seq-dup": dups.join(','),
+        className: "flex flex-wrap items-center gap-2 p-2 rounded-xl bg-amber-50 border border-amber-200 text-xs font-bold text-amber-900"
+      }, ce("span", null, "같은 순번이 있어요: ", dups.map(n => n + '번').join(', '), ". 지금 순서대로 1번부터 다시 매길 수 있어요."), ce("button", {
+        type: "button",
+        "data-att-seq-renumber": "1",
+        onClick: () => {
+          const n = attRosterRenumber(gCid);
+          toast(n ? `순번을 1번부터 다시 매겼어요. ${n}명의 순번이 바뀌었어요.` : '바꿀 순번이 없어요.', 'success');
+        },
+        className: "px-3 py-1.5 rounded-lg bg-amber-500 hover:bg-amber-600 text-white text-xs font-extrabold"
+      }, "순번 다시 매기기")) : null;
+    })(), renderSortBar('roster'), ce("div", {
       className: "overflow-x-auto rounded-xl border border-slate-200"
     }, ce("table", {
       className: "w-full text-xs"
@@ -9132,9 +9298,8 @@ const AttendanceBook = ({
         "data-att-seq-input": r.sid,
         onBlur: e => {
           const v = e.target.value.replace(/\D/g, '').slice(0, 3);
-          if (v !== String(r.seq || '')) attPatchRosterRow(gCid, r.sid, {
-            seq: v
-          });
+          // 95판: 순번을 옮기면 사이에 있는 학생들 순번이 함께 밀리거나 당겨져요
+          if (v !== String(r.seq || '')) attRosterMove(gCid, r.sid, v);
         },
         className: "w-12 px-2 py-1 rounded-lg border border-slate-300 text-xs font-bold text-center"
       })), ce("td", {
@@ -9220,9 +9385,11 @@ const AttendanceBook = ({
         type: "button",
         title: "명단에서 빼기 (출석·메모는 남아요)",
         "data-att-roster-del": r.sid,
-        onClick: () => attPatchRosterRow(gCid, r.sid, {
-          gone: 1
-        }),
+        onClick: () => {
+          // 95판: 뺀 자리 뒤 학생 순번은 하나씩 당겨져요
+          attRosterRemove(gCid, r.sid);
+          toast(`${r.n || r.sid} 학생을 명단에서 뺐어요.${attSeqNum(r.seq) ? ' 뒤 학생들 순번은 하나씩 당겨졌어요.' : ''} 출석·메모는 남아요.`, 'info');
+        },
         className: "px-2 py-0.5 rounded-md text-slate-400 hover:text-rose-600 text-sm font-black"
       }, "×")));
     })))), Object.keys(aliasMap).length > 0 && ce("div", {
@@ -26283,9 +26450,9 @@ service cloud.firestore {
   const renderToast = () => React.createElement(React.Fragment, null, renderNetBanner(), renderNewVerBanner(), renderVersionBadge(), renderScreenJoinPopup(), renderToastBox());
   const renderVersionBadge = () => React.createElement("div", {
     "data-app-version": APP_VERSION,
-    title: `동구샘과 참깨놀이 (${CP_STUDENT_APP ? '학생용' : '교사용'} ${APP_VERSION})`,
+    title: `${CP_STUDENT_APP ? '학생용' : '교사용'} ${APP_VERSION}`,
     className: "fixed left-1.5 bottom-1 z-[230] pointer-events-none select-none px-1.5 py-0.5 rounded-md bg-white/70 text-slate-500 text-[10px] font-bold leading-none tracking-tight"
-  }, "동구샘과 참깨놀이");
+  }, String(APP_VERSION));
   const renderToastBox = () => {
     if (!toast) return null;
     const bgColors = {
