@@ -3893,7 +3893,7 @@ const SurveyRunner = ({
 };
 const CLASSPLAY_FIREBASE_CONFIG = null;
 const CP_STUDENT_APP = true;
-const APP_VERSION = 102;
+const APP_VERSION = 104;
 const STUDENT_CFG_KEY = 'cp_student_cfg_v1';
 const FB_CFG_KEY = 'cp_fb_config_v1';
 const PUBLIC_URL_KEY = 'cp_public_url_v1';
@@ -5577,7 +5577,7 @@ const quizResponseGroups = (content, students) => {
     none
   };
 };
-// ── 102판: 출석부함 ─────────────────────────────────────────────
+// ── 104판: 출석부함 ─────────────────────────────────────────────
 // 학생이 수업방에 들어오면 학생 기기가 room_{방코드}_attendance 에 입장 날짜·시각을 한 줄 남긴다.
 // 교사용은 그 기록과 접속 학생 목록을 이 기기(IndexedDB)의 출석부함에 모은다 (수업방 = 수업 한 번, 방의 학년·학급 = 학급).
 // 교사 메모는 학생 개인 정보라 서버(누구나 읽을 수 있는 경로)에 올리지 않고 이 기기에만 저장한다.
@@ -6069,6 +6069,17 @@ const attRecord = (room, info, recs) => {
     const old = book.lessons[id];
     const delAt = Number(book.del && book.del.lessons && book.del.lessons[id]) || 0;
     let list = Array.isArray(recs) ? recs : [];
+    {
+      // 103판: 전출 표시된 학생은 들어와도 입장 기록을 남기지 않아요
+      const i0 = info || {};
+      const cls = book.classes || {};
+      const c0 = [old && old.cid, i0.cid].map(x => String(x || '').trim()).find(x => x && cls[x]);
+      const lab = String(old && old.classLabel || i0.classLabel || '').trim();
+      const hit = !c0 && lab ? attClassesOf(book).find(c => c.label && (c.label === lab || c.name === lab)) : null;
+      const cid0 = c0 || (hit ? hit.id : '');
+      if (cid0) list = list.filter(r => !attIsOut(book, cid0, String(r && r.sid || '').trim()));
+      if (!old && !list.length) return null;
+    }
     if (!old && delAt) {
       list = list.filter(r => r && !r.roster && Number(r.at) > delAt);
       if (!list.length) return null;
@@ -6249,7 +6260,7 @@ const attStudentEntry = (sdk, db, appId, room, sid, name, info) => {
       grade: String(i.grade || ''),
       classNum: String(i.classNum || ''),
       cid: String(i.cid || ''),
-      v: 102
+      v: 104
     };
     const ref = sdk.doc(db, 'artifacts', appId, 'public', 'data', `room_${room}_attendance`, `${sid}_${at}`);
     Promise.resolve(sdk.setDoc(ref, rec)).then(() => {
@@ -7215,6 +7226,21 @@ const attRowTags = x => {
   if (x && x.etc) t.add('기타');
   return ATT_TAGS.filter(k => t.has(k));
 };
+// 103판: 전출 학생은 전출 표시가 있는 동안 출결·입장·메모를 새로 적지 않아요 (전출을 풀면 다시 적어요)
+const attIsOut = (book, cid, sid) => {
+  if (!cid || !sid) return false;
+  const to = ((book && book.alias || {})[cid] || {})[sid];
+  const s = to && to.to ? String(to.to) : String(sid);
+  const x = ((book && book.roster || {})[cid] || {})[s];
+  return !!(x && !x.gone && attRowTags(x).includes('전출'));
+};
+// 104판: 전출한 날 (이날부터 출석 수에서 빼요). 예전에 전출로 표시한 학생은 명렬표를 마지막으로 바꾼 날로 봐요
+const attOutDayOf = x => {
+  if (!x || !attRowTags(x).includes('전출')) return '';
+  if (x.outDay && /^\d{4}-\d{2}-\d{2}$/.test(x.outDay)) return x.outDay;
+  return x.u ? attDayOf(x.u) : '';
+};
+const attOutMsg = '전출한 학생이라 기록할 수 없어요. 명렬표에서 전출을 풀면 다시 적을 수 있어요.';
 const attTagsText = x => attRowTags(x).map(t => t === '기타' && x.etc ? `기타: ${x.etc}` : t).join(', ');
 const attParseTags = text => {
   const tags = [];
@@ -7325,6 +7351,7 @@ const attApplyRoster = (cid, rows, replace) => AttStore.update(b => {
       tags,
       etc: keep ? old.etc || '' : r.etc || '',
       out: tags.includes('전출') ? 1 : 0,
+      outDay: tags.includes('전출') ? attOutDayOf(old) || attDayOf(t) : '',
       seq: r.seq !== undefined && r.seq !== '' ? String(r.seq) : old.seq || '',
       u: t
     };
@@ -7350,6 +7377,21 @@ const attPatchRosterRow = (cid, sid, patch) => AttStore.update(b => {
     n: '',
     tags: [],
     etc: ''
+  };
+  // 104판: 전출을 켜면 그날을 전출한 날로 적고, 풀면 지워요
+  const nx = {
+    ...old,
+    ...patch
+  };
+  if (!attRowTags(nx).includes('전출')) patch = {
+    ...patch,
+    outDay: ''
+  };else if (!patch.outDay && !attRowTags(old).includes('전출')) patch = {
+    ...patch,
+    outDay: attDayOf(nowMs())
+  };else if (!patch.outDay && !old.outDay) patch = {
+    ...patch,
+    outDay: attOutDayOf(old) || attDayOf(nowMs())
   };
   return {
     ...b,
@@ -8586,6 +8628,15 @@ const AttendanceBook = ({
   });
   const saveDraft = () => {
     if (!draft) return;
+    if (memoOut({
+      sid: draft.sid,
+      lesson: draft.lesson,
+      cid: (memoList.find(x => x.id === draft.id) || {}).cid
+    })) {
+      setDraft(null);
+      toast(attOutMsg, 'error');
+      return;
+    }
     const text = String(draft.text || '').trim();
     if (!text) {
       toast('메모 내용을 입력해 주세요.', 'error');
@@ -8704,7 +8755,22 @@ const AttendanceBook = ({
     const m = markOf(sid, col);
     return m ? m.k !== '결과' : enteredOn(sid, col).length > 0;
   };
-  const presentCount = sid => dayCols.filter(c => presentIn(sid, c)).length;
+  // 103판: 맨 오른쪽 '출석'은 출결 기록(결과·지각·조퇴·출석인정·기타)이 하나도 없는 칸 수
+  // 104판: 전출한 학생은 전출한 날부터의 칸을 분자·분모 모두에서 빼요
+  const outDayMap = {};
+  rosterRows.forEach(r => {
+    const od = attOutDayOf(r);
+    if (od) outDayMap[r.sid] = od;
+  });
+  const colsFor = sid => outDayMap[sid] ? dayCols.filter(c => c.day < outDayMap[sid]) : dayCols;
+  const presentCount = sid => colsFor(sid).filter(c => !markOf(sid, c)).length;
+  const outNow = sid => !!gCid && attIsOut(book, gCid, sid);
+  const memoOut = m => {
+    if (!m || !m.sid) return false;
+    const L = m.lesson && lessons[m.lesson];
+    const cid = m.cid || (L ? lessonCid(L) : '') || gCid;
+    return attIsOut(book, cid, String(m.sid));
+  };
   const markText = m => m.k + (m.note ? `(${m.note})` : '');
   const sheetRows = (() => {
     const out = rosterRows.map(r => ({
@@ -8765,7 +8831,7 @@ const AttendanceBook = ({
   const dayNote = day => (book.memos || {})[noteKey(day)] || null;
   const noteDefault = col => [...new Set(col.ss.map(s => s.L.title).filter(Boolean))].join(' / ');
   const dayMemo = (sid, day) => (book.memos || {})[memoKey(sid, day)] || null;
-  const tagText = r => attTagsText(r);
+  const tagText = r => attTagsText(r).replace('전출', outDayMap[r.sid] ? `전출(${outDayMap[r.sid]}부터)` : '전출');
   // 87판: 고른 기간(오늘·이번 주·이번 달·학기, 월을 고르면 그 달)에 메모가 있는 학생 표시
   const pFrom = mon ? [from, `${mon}-01`].filter(Boolean).sort().pop() : from;
   const pTo = mon ? [to, `${mon}-31`].filter(Boolean).sort()[0] : to;
@@ -8794,7 +8860,7 @@ const AttendanceBook = ({
       const m = markOf(r.sid, c);
       if (m) return markText(m) + (ts.length ? ` ${attTimeOf(ts[0])}` : '');
       return ts.length ? `○ ${attTimeOf(ts[0])}` : '';
-    }), `${presentCount(r.sid)}/${dayCols.length}`]));
+    }), `${presentCount(r.sid)}/${colsFor(r.sid).length}`]));
     const nameOf = {};
     sheetRows.forEach(r => {
       nameOf[r.sid] = r.name;
@@ -8828,6 +8894,11 @@ const AttendanceBook = ({
   const saveCell = () => {
     const c = cellEdit;
     if (!c) return;
+    if (outNow(c.sid)) {
+      setCellEdit(null);
+      toast(attOutMsg, 'error');
+      return;
+    }
     const text = String(c.text || '').trim();
     const id = memoKey(c.sid, c.day);
     if (!text) {
@@ -8964,6 +9035,11 @@ const AttendanceBook = ({
     const d = markDlg;
     const close = () => setMarkDlg(null);
     const save = (k, note) => {
+      if (outNow(d.sid)) {
+        close();
+        toast(attOutMsg, 'error');
+        return;
+      }
       attSetMark(gCid, d.col, d.sid, k, note);
       close();
       toast(`${d.name || d.sid} 학생 ${d.label}: ${k}${note && ATT_MARK_NOTE.includes(k) ? `(${String(note).trim()})` : ''}${d.kind === 'edit' ? '(으)로 고쳤어요.' : '(으)로 적었어요.'}`, 'success');
@@ -9160,6 +9236,7 @@ const AttendanceBook = ({
           tags: attRowTags(src),
           etc: src.etc || '',
           out: src.out ? 1 : 0,
+          outDay: attOutDayOf(src),
           gone: 0
         });
         attSetHide(to.id, d.sid, false);
@@ -9389,10 +9466,12 @@ const AttendanceBook = ({
     key: t,
     "data-att-role": `${r.sid}:${t}`,
     className: `mr-1 px-1.5 py-0.5 rounded text-[10px] font-black ${t === '전출' ? 'bg-slate-200 text-slate-600' : t === '기타' ? 'bg-slate-100 text-slate-700' : 'bg-indigo-100 text-indigo-800'}`
-  }, t === '기타' && r.etc ? `기타: ${r.etc}` : t))), dayCols.map(c => {
+  }, t === '기타' && r.etc ? `기타: ${r.etc}` : t === '전출' && outDayMap[r.sid] ? `전출 ${outDayMap[r.sid].slice(5).replace('-', '/').replace(/^0/, '').replace('/0', '/')}~` : t))), dayCols.map(c => {
     const ts = enteredOn(r.sid, c);
     const mm = dayMemo(r.sid, c.day);
     const mk = markOf(r.sid, c);
+    const lockOut = outNow(r.sid);
+    const afterOut = !!(outDayMap[r.sid] && c.day >= outDayMap[r.sid]);
     const marking = !!(gCid && markCol && markCol.key === c.key);
     // 97판: 한 칸 안에서 위쪽은 출결(고르기·고치기·지우기), 아래쪽은 메모로 나눠요
     const openMark = () => setMarkDlg(mk ? {
@@ -9425,8 +9504,12 @@ const AttendanceBook = ({
     return ce("td", {
       key: c.key,
       className: "px-0.5 py-0.5 text-center whitespace-nowrap align-middle",
+      "data-att-afterout": afterOut ? '1' : undefined,
+      title: afterOut ? '전출한 날부터라 출석 수에 넣지 않아요' : undefined,
       style: marking ? {
         background: '#f0f9ff'
+      } : afterOut ? {
+        background: '#f1f5f9'
       } : undefined
     }, ce("div", {
       "data-att-cellbox": `${r.sid}@${c.key}`,
@@ -9435,16 +9518,18 @@ const AttendanceBook = ({
       type: "button",
       "data-att-cellcol": `${r.sid}@${c.key}`,
       "data-att-mark": mk ? mk.k : undefined,
-      title: [mk ? markText(mk) : '', ts.length ? `${attTimeOf(ts[0])}에 들어옴` : '들어온 기록 없음', mk ? '눌러서 출결 고치기·지우기' : '눌러서 출결 적기'].filter(Boolean).join(' · '),
-      onClick: openMark,
-      className: "flex items-center justify-center w-full h-7 rounded-md hover:bg-slate-100"
+      "data-att-locked": lockOut ? '전출' : undefined,
+      title: [mk ? markText(mk) : '', ts.length ? `${attTimeOf(ts[0])}에 들어옴` : '들어온 기록 없음', lockOut ? '전출한 학생이라 기록할 수 없어요' : mk ? '눌러서 출결 고치기·지우기' : '눌러서 출결 적기'].filter(Boolean).join(' · '),
+      onClick: lockOut ? () => toast(attOutMsg, 'error') : openMark,
+      className: `flex items-center justify-center w-full h-7 rounded-md ${lockOut ? 'bg-slate-50 cursor-not-allowed' : 'hover:bg-slate-100'}`
     }, markFace) : ce("span", {
       className: "flex items-center justify-center w-full h-7"
     }, markFace), ce("button", {
       type: "button",
       "data-att-cell": `${r.sid}@${c.day}`,
-      title: mm ? `메모: ${mm.text} · 눌러서 고치기` : '눌러서 메모 쓰기',
-      onClick: () => setCellEdit({
+      "data-att-locked": lockOut ? '전출' : undefined,
+      title: lockOut ? (mm ? `메모: ${mm.text} · ` : '') + '전출한 학생이라 메모를 적을 수 없어요' : mm ? `메모: ${mm.text} · 눌러서 고치기` : '눌러서 메모 쓰기',
+      onClick: lockOut ? () => toast(attOutMsg, 'error') : () => setCellEdit({
         sid: r.sid,
         name: r.name,
         day: c.day,
@@ -9452,11 +9537,11 @@ const AttendanceBook = ({
         times: ts,
         text: mm ? mm.text : ''
       }),
-      className: "flex items-center justify-center w-full h-4 rounded text-[10px] leading-none text-slate-300 hover:bg-indigo-50"
-    }, "✎")));
+      className: `flex items-center justify-center w-full h-4 rounded text-[10px] leading-none text-slate-300 ${lockOut ? 'cursor-not-allowed' : 'hover:bg-indigo-50'}`
+    }, lockOut ? "🔒" : "✎")));
   }), ce("td", {
     className: "px-2 py-1.5 text-center font-black text-slate-700 whitespace-nowrap"
-  }, presentCount(r.sid), "/", dayCols.length))))))));
+  }, presentCount(r.sid), "/", colsFor(r.sid).length))))))));
   const renderCellEdit = () => {
     const c = cellEdit;
     if (c.note) {
@@ -9619,7 +9704,10 @@ const AttendanceBook = ({
       className: "flex flex-wrap items-center justify-between gap-2 mb-1"
     }, ce("span", {
       className: "text-xs font-black text-amber-800"
-    }, attDayLabel(m.day || attDayOf(m.at)), " · ", m.lessonLabel || '수업과 관계없는 메모'), ce("span", {
+    }, attDayLabel(m.day || attDayOf(m.at)), " · ", m.lessonLabel || '수업과 관계없는 메모'), memoOut(m) ? ce("span", {
+      "data-att-memo-locked": m.id,
+      className: "text-[11px] font-extrabold text-slate-500"
+    }, "🔒 전출이라 고칠 수 없어요") : ce("span", {
       className: "flex items-center gap-1"
     }, ce("button", {
       type: "button",
@@ -9657,6 +9745,11 @@ const AttendanceBook = ({
       "data-att-panel-save": "1",
       onClick: () => {
         const t = String(panelEdit.text || '').trim();
+        if (memoOut(m)) {
+          setPanelEdit(null);
+          toast(attOutMsg, 'error');
+          return;
+        }
         if (!t) {
           toast('메모 내용을 입력해 주세요. 지우려면 [지우기]를 눌러요.', 'error');
           return;
@@ -10069,7 +10162,20 @@ const AttendanceBook = ({
           },
           className: `mr-1 px-2 py-0.5 rounded-md text-[11px] font-black border ${on ? 'bg-indigo-600 text-white border-indigo-600' : 'bg-white text-slate-500 border-slate-300'}`
         }, t);
-      })), ce("td", {
+      }), tags.includes('전출') && ce("label", {
+        className: "ml-1 inline-flex items-center gap-1 text-[11px] font-bold text-slate-500"
+      }, "전출한 날", ce("input", {
+        type: "date",
+        "data-att-outday": r.sid,
+        value: attOutDayOf(r),
+        onChange: e => {
+          const v = e.target.value;
+          if (/^\d{4}-\d{2}-\d{2}$/.test(v)) attPatchRosterRow(gCid, r.sid, {
+            outDay: v
+          });
+        },
+        className: "px-1 py-0.5 rounded border border-slate-300 text-[11px] font-bold"
+      }))), ce("td", {
         className: "px-2 py-1.5"
       }, ce("input", {
         type: "text",
@@ -10203,7 +10309,10 @@ const AttendanceBook = ({
     className: "flex flex-wrap items-center justify-between gap-2 mb-1"
   }, ce("span", {
     className: "text-xs font-black text-amber-800"
-  }, attDayLabel(m.day || attDayOf(m.at)), m.group ? '' : ` ${attTimeOf(m.at)}`, " · ", m.lessonLabel || '수업과 관계없는 메모'), ce("span", {
+  }, attDayLabel(m.day || attDayOf(m.at)), m.group ? '' : ` ${attTimeOf(m.at)}`, " · ", m.lessonLabel || '수업과 관계없는 메모'), memoOut(m) ? ce("span", {
+    "data-att-memo-locked": m.id,
+    className: "text-[11px] font-extrabold text-slate-500"
+  }, "🔒 전출이라 고칠 수 없어요") : ce("span", {
     className: "flex items-center gap-1"
   }, ce("button", {
     type: "button",
@@ -10428,9 +10537,11 @@ const AttendanceBook = ({
         }, ce("button", {
           type: "button",
           "data-att-memo-add": r.sid,
+          disabled: attIsOut(book, lessonCid(curL), r.sid),
+          title: attIsOut(book, lessonCid(curL), r.sid) ? '전출한 학생이라 메모를 적을 수 없어요' : undefined,
           onClick: () => openMemo(r.sid, r.name, curL.id),
-          className: "px-2 py-1 rounded-lg bg-amber-500 hover:bg-amber-600 text-white text-[11px] font-extrabold"
-        }, "📝 메모")));
+          className: "px-2 py-1 rounded-lg bg-amber-500 hover:bg-amber-600 disabled:bg-slate-300 disabled:cursor-not-allowed text-white text-[11px] font-extrabold"
+        }, attIsOut(book, lessonCid(curL), r.sid) ? "🔒 전출" : "📝 메모")));
       })))));
     }
     return ce("div", {
