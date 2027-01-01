@@ -3893,7 +3893,7 @@ const SurveyRunner = ({
 };
 const CLASSPLAY_FIREBASE_CONFIG = null;
 const CP_STUDENT_APP = true;
-const APP_VERSION = 99;
+const APP_VERSION = 100;
 const STUDENT_CFG_KEY = 'cp_student_cfg_v1';
 const FB_CFG_KEY = 'cp_fb_config_v1';
 const PUBLIC_URL_KEY = 'cp_public_url_v1';
@@ -5574,7 +5574,7 @@ const quizResponseGroups = (content, students) => {
     none
   };
 };
-// ── 99판: 출석부함 ─────────────────────────────────────────────
+// ── 100판: 출석부함 ─────────────────────────────────────────────
 // 학생이 수업방에 들어오면 학생 기기가 room_{방코드}_attendance 에 입장 날짜·시각을 한 줄 남긴다.
 // 교사용은 그 기록과 접속 학생 목록을 이 기기(IndexedDB)의 출석부함에 모은다 (수업방 = 수업 한 번, 방의 학년·학급 = 학급).
 // 교사 메모는 학생 개인 정보라 서버(누구나 읽을 수 있는 경로)에 올리지 않고 이 기기에만 저장한다.
@@ -6246,7 +6246,7 @@ const attStudentEntry = (sdk, db, appId, room, sid, name, info) => {
       grade: String(i.grade || ''),
       classNum: String(i.classNum || ''),
       cid: String(i.cid || ''),
-      v: 99
+      v: 100
     };
     const ref = sdk.doc(db, 'artifacts', appId, 'public', 'data', `room_${room}_attendance`, `${sid}_${at}`);
     Promise.resolve(sdk.setDoc(ref, rec)).then(() => {
@@ -7618,6 +7618,115 @@ const attResetClass = (cid, ids) => AttStore.update(b => {
     }
   };
 });
+// 100판: 엑셀 파일(.xlsx) 만들기 — 압축 없이 묶는 가장 단순한 모양 (여러 시트, 첫 줄 굵게·고정)
+const attCrcT = (() => {
+  const t = new Uint32Array(256);
+  for (let n = 0; n < 256; n++) {
+    let c = n;
+    for (let k = 0; k < 8; k++) c = c & 1 ? 0xEDB88320 ^ c >>> 1 : c >>> 1;
+    t[n] = c >>> 0;
+  }
+  return t;
+})();
+const attCrc = u => {
+  let c = 0xFFFFFFFF;
+  for (let i = 0; i < u.length; i++) c = attCrcT[(c ^ u[i]) & 255] ^ c >>> 8;
+  return (c ^ 0xFFFFFFFF) >>> 0;
+};
+const attUtf8 = v => typeof TextEncoder !== 'undefined' ? new TextEncoder().encode(v) : Uint8Array.from(unescape(encodeURIComponent(v)), ch => ch.charCodeAt(0));
+const attZipStore = files => {
+  const enc = {
+    encode: attUtf8
+  };
+  const parts = [],
+    cen = [];
+  let off = 0;
+  files.forEach(f => {
+    const nm = enc.encode(f.name);
+    const data = typeof f.data === 'string' ? enc.encode(f.data) : f.data;
+    const crc = attCrc(data),
+      sz = data.length;
+    const h = new DataView(new ArrayBuffer(30));
+    h.setUint32(0, 0x04034b50, true);
+    h.setUint16(4, 20, true);
+    h.setUint16(6, 0x0800, true);
+    h.setUint16(12, 0x21, true);
+    h.setUint32(14, crc, true);
+    h.setUint32(18, sz, true);
+    h.setUint32(22, sz, true);
+    h.setUint16(26, nm.length, true);
+    parts.push(new Uint8Array(h.buffer), nm, data);
+    const c = new DataView(new ArrayBuffer(46));
+    c.setUint32(0, 0x02014b50, true);
+    c.setUint16(4, 20, true);
+    c.setUint16(6, 20, true);
+    c.setUint16(8, 0x0800, true);
+    c.setUint16(14, 0x21, true);
+    c.setUint32(16, crc, true);
+    c.setUint32(20, sz, true);
+    c.setUint32(24, sz, true);
+    c.setUint16(28, nm.length, true);
+    c.setUint32(42, off, true);
+    cen.push(new Uint8Array(c.buffer), nm);
+    off += 30 + nm.length + sz;
+  });
+  const cenSize = cen.reduce((a, b) => a + b.length, 0);
+  const e = new DataView(new ArrayBuffer(22));
+  e.setUint32(0, 0x06054b50, true);
+  e.setUint16(8, files.length, true);
+  e.setUint16(10, files.length, true);
+  e.setUint32(12, cenSize, true);
+  e.setUint32(16, off, true);
+  return [...parts, ...cen, new Uint8Array(e.buffer)];
+};
+const attXmlEsc = v => String(v == null ? '' : v).replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F]/g, '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+const attColName = i => {
+  let s = '';
+  i += 1;
+  while (i > 0) {
+    const m = (i - 1) % 26;
+    s = String.fromCharCode(65 + m) + s;
+    i = Math.floor((i - 1) / 26);
+  }
+  return s;
+};
+const attSheetXml = sh => {
+  const cols = (sh.widths || []).map((w, i) => `<col min="${i + 1}" max="${i + 1}" width="${w}" customWidth="1"/>`).join('');
+  const rows = (sh.rows || []).map((r, ri) => `<row r="${ri + 1}">${r.map((v, ci) => {
+    const ref = attColName(ci) + (ri + 1);
+    const st = ri === 0 ? ' s="1"' : sh.wrapCol === ci ? ' s="2"' : '';
+    if (typeof v === 'number' && Number.isFinite(v)) return `<c r="${ref}"${st}><v>${v}</v></c>`;
+    if (v === '' || v == null) return '';
+    return `<c r="${ref}" t="inlineStr"${st}><is><t xml:space="preserve">${attXmlEsc(v)}</t></is></c>`;
+  }).join('')}</row>`).join('');
+  return `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetViews><sheetView workbookViewId="0"><pane ySplit="1" topLeftCell="A2" activePane="bottomLeft" state="frozen"/></sheetView></sheetViews>${cols ? `<cols>${cols}</cols>` : ''}<sheetData>${rows}</sheetData></worksheet>`;
+};
+const attSaveXlsx = (sheets, name) => {
+  const NS = 'http://schemas.openxmlformats.org/spreadsheetml/2006/main';
+  const RN = 'http://schemas.openxmlformats.org/officeDocument/2006/relationships';
+  const files = [{
+    name: '[Content_Types].xml',
+    data: `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/><Override PartName="/xl/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml"/>${sheets.map((_, i) => `<Override PartName="/xl/worksheets/sheet${i + 1}.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>`).join('')}</Types>`
+  }, {
+    name: '_rels/.rels',
+    data: `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="${RN}/officeDocument" Target="xl/workbook.xml"/></Relationships>`
+  }, {
+    name: 'xl/workbook.xml',
+    data: `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><workbook xmlns="${NS}" xmlns:r="${RN}"><sheets>${sheets.map((sh, i) => `<sheet name="${attXmlEsc(String(sh.name).slice(0, 31))}" sheetId="${i + 1}" r:id="rId${i + 1}"/>`).join('')}</sheets></workbook>`
+  }, {
+    name: 'xl/_rels/workbook.xml.rels',
+    data: `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">${sheets.map((_, i) => `<Relationship Id="rId${i + 1}" Type="${RN}/worksheet" Target="worksheets/sheet${i + 1}.xml"/>`).join('')}<Relationship Id="rId${sheets.length + 1}" Type="${RN}/styles" Target="styles.xml"/></Relationships>`
+  }, {
+    name: 'xl/styles.xml',
+    data: `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><styleSheet xmlns="${NS}"><fonts count="2"><font><sz val="11"/><name val="맑은 고딕"/></font><font><b/><sz val="11"/><name val="맑은 고딕"/></font></fonts><fills count="2"><fill><patternFill patternType="none"/></fill><fill><patternFill patternType="gray125"/></fill></fills><borders count="1"><border><left/><right/><top/><bottom/><diagonal/></border></borders><cellStyleXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0"/></cellStyleXfs><cellXfs count="3"><xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0"/><xf numFmtId="0" fontId="1" fillId="0" borderId="0" xfId="0" applyFont="1"/><xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0" applyAlignment="1"><alignment wrapText="1" vertical="top"/></xf></cellXfs><cellStyles count="1"><cellStyle name="Normal" xfId="0" builtinId="0"/></cellStyles></styleSheet>`
+  }, ...sheets.map((sh, i) => ({
+    name: `xl/worksheets/sheet${i + 1}.xml`,
+    data: attSheetXml(sh)
+  }))];
+  return saveBlobFile(new Blob(attZipStore(files), {
+    type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'
+  }), name);
+};
 const attRosterTemplate = () => attSaveCsv([['수업반', '순번', '학번', '이름', '역할'], ['', '1', '10101', '이한', '반장'], ['', '2', '10102', '김하늘', '배구부, 위탁'], ['', '3', '10103', '박바다', '기타: 방송부'], ['', '4', '10104', '최강', '전입']], '참깨놀이_명렬표_양식.csv');
 // 새방 개설 창 위쪽: 이번 학기 학급 버튼. 누르면 그 학급으로 바로 새 방을 연다.
 const ClassPicker = ({
@@ -8241,6 +8350,12 @@ const AttendanceBook = ({
     } catch (e) {}
   };
   const [sheetQ, setSheetQ] = useState('');
+  // 100판: 출석부 머리줄 정렬, 메모(기록) 찾기
+  const [colSort, setColSort] = useState({
+    k: 'seq',
+    d: 1
+  });
+  const [memoQ, setMemoQ] = useState('');
   const rosterFileRef = useRef(null);
   const [mergeDlg, setMergeDlg] = useState(null);
   // 96판: 출결 기록할 날짜·칸, 출결 고르기 창, 명단 추가·이동·삭제·학급 출석부 지우기 창
@@ -8613,11 +8728,35 @@ const AttendanceBook = ({
       });
       if (st.n) e.name = st.n;
     }));
-    return [...attSortRoster(out, sortMode), ...attSortRoster(Object.values(extra), sortMode === 'seq' ? 'sid' : sortMode)];
+    const MRANK = {
+      결과: 0,
+      지각: 1,
+      조퇴: 2,
+      기타: 3,
+      출석인정: 4
+    };
+    const rankOf = (sid, c) => {
+      const m = markOf(sid, c);
+      if (m) return MRANK[m.k] !== undefined ? MRANK[m.k] : 5;
+      return enteredOn(sid, c).length ? 6 : 7;
+    };
+    const sortRows = list => {
+      const {
+        k,
+        d
+      } = colSort;
+      if (k === 'seq' || k === 'sid' || k === 'name') {
+        const base = attSortRoster(list, k);
+        return d > 0 ? base : base.reverse();
+      }
+      const col = k === 'cnt' ? null : dayCols.find(c => c.key === k);
+      if (k !== 'cnt' && !col) return attSortRoster(list, 'seq');
+      return list.slice().sort((a, b) => (col ? rankOf(a.sid, col) - rankOf(b.sid, col) : presentCount(a.sid) - presentCount(b.sid)) * d || attCmpSid(a.sid, b.sid));
+    };
+    return [...sortRows(out), ...sortRows(Object.values(extra))];
   })();
   const gClass = gCid ? (book.classes || {})[gCid] : null;
   const subjOf = gClass ? attClassSubject(gClass) : groupName(gk).split('·')[0].trim();
-  const shownRows = sheetQ.trim() ? sheetRows.filter(r => attRowMatch(r, sheetQ)) : sheetRows;
   const memoKey = (sid, day) => `d:${gCid || gk}:${sid}:${day}`;
   const noteKey = day => `n:${gCid || gk}:${day}`;
   const dayNote = day => (book.memos || {})[noteKey(day)] || null;
@@ -8631,24 +8770,57 @@ const AttendanceBook = ({
     const d = m.day || attDayOf(m.at);
     return (!pFrom || d >= pFrom) && (!pTo || d <= pTo);
   }).length;
+  // 100판: 찾기는 메모(기록) 내용으로 — 이 기간 메모에 찾는 말이 들어간 학생만 보여요
+  const mq = memoQ.trim();
+  const inP = m => {
+    const d = m.day || attDayOf(m.at);
+    return (!pFrom || d >= pFrom) && (!pTo || d <= pTo);
+  };
+  const memoHitCount = sid => mq ? memoList.filter(m => String(m.sid) === String(sid) && m.kind !== 'note' && inP(m) && String(m.text || '').includes(mq)).length : 0;
+  const shownRows = mq ? sheetRows.filter(r => memoHitCount(r.sid) > 0) : sheetRows;
+  const noteHits = mq ? memoList.filter(m => m.kind === 'note' && String(m.id || '').startsWith(`n:${gCid || gk}:`) && inP(m) && String(m.text || '').includes(mq)) : [];
   const csvSheet = () => {
     if (!sheetRows.length && !dayCols.length) {
-      toast('내려받을 명렬표나 수업 기록이 없어요.', 'error');
+      toast('저장할 명렬표나 수업 기록이 없어요.', 'error');
       return;
     }
+    // 100판: 엑셀 파일(.xlsx) 두 시트 — ① 출석부 ② 누가기록(선생님 기록을 날짜순으로)
     const rows = [['과목명', '순번', '학번', '이름', '역할', ...dayCols.map(c => c.day + (c.no ? `(${c.no})` : '')), '출석']];
-    shownRows.forEach(r => rows.push([subjOf, r.seq || '', r.sid, r.name, [r.inRoster ? '' : '명렬표에 없음', tagText(r)].filter(Boolean).join(', '), ...dayCols.map(c => {
+    shownRows.forEach(r => rows.push([subjOf, r.seq ? Number(r.seq) : '', r.sid, r.name, [r.inRoster ? '' : '명렬표에 없음', tagText(r)].filter(Boolean).join(', '), ...dayCols.map(c => {
       const ts = enteredOn(r.sid, c);
       const m = markOf(r.sid, c);
       if (m) return markText(m) + (ts.length ? ` ${attTimeOf(ts[0])}` : '');
       return ts.length ? `○ ${attTimeOf(ts[0])}` : '';
     }), `${presentCount(r.sid)}/${dayCols.length}`]));
-    rows.push(['', '', '', '수업 기록', '', ...dayCols.map(c => {
-      const nt = dayNote(c.day);
-      return nt ? nt.text : noteDefault(c);
-    }), '']);
-    attSaveCsv(rows, `출석부_${fileSafe(groupName(gk))}_${mon ? mon.replace('-', '') : attSemKeyLabel(curSem).replace(/\s+/g, '')}.csv`);
-    toast('출석부를 엑셀에서 열 수 있는 파일(CSV)로 내려받았어요.', 'success');
+    const nameOf = {};
+    sheetRows.forEach(r => {
+      nameOf[r.sid] = r.name;
+    });
+    const recs = [];
+    memoList.forEach(m => {
+      if (!inP(m)) return;
+      const d = m.day || attDayOf(m.at);
+      if (m.kind === 'note') {
+        if (String(m.id || '').startsWith(`n:${gCid || gk}:`) && String(m.text || '').trim()) recs.push([d, '수업 기록', '', '', groupName(gk), m.text]);
+      } else if (nameOf[String(m.sid)] !== undefined && String(m.text || '').trim()) recs.push([d, '학생 메모', String(m.sid), nameOf[String(m.sid)] || m.name || '', m.lessonLabel || '', m.text]);
+    });
+    dayCols.forEach(c => {
+      if (dayNote(c.day)) return;
+      const def = noteDefault(c);
+      if (def && !recs.some(x => x[0] === c.day && x[1] === '수업 활동')) recs.push([c.day, '수업 활동', '', '', groupName(gk), def]);
+    });
+    recs.sort((a, b) => a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : (a[1] === '학생 메모' ? 1 : 0) - (b[1] === '학생 메모' ? 1 : 0) || attCmpSid(a[2] || '0', b[2] || '0'));
+    attSaveXlsx([{
+      name: '출석부',
+      rows,
+      widths: [12, 6, 10, 10, 16, ...dayCols.map(() => 16), 8]
+    }, {
+      name: '누가기록',
+      rows: [['날짜', '구분', '학번', '이름', '수업', '내용'], ...recs],
+      widths: [12, 10, 10, 10, 22, 70],
+      wrapCol: 5
+    }], `출석부_${fileSafe(groupName(gk))}_${mon ? mon.replace('-', '') : attSemKeyLabel(curSem).replace(/\s+/g, '')}.xlsx`);
+    toast('출석부를 엑셀 파일로 저장했어요. 두 번째 시트 \'누가기록\'에 선생님 기록이 날짜순으로 있어요.', 'success');
   };
   const saveCell = () => {
     const c = cellEdit;
@@ -8737,6 +8909,21 @@ const AttendanceBook = ({
     setMarkDay(d);
     setMarkPick('');
   };
+  const sortBtn = (key, label) => ce("button", {
+    type: "button",
+    "data-att-colsort": key,
+    title: `${label || '출결'} 순서로 정렬 (한 번 더 누르면 반대로)`,
+    onClick: () => setColSort(p => p.k === key ? {
+      k: key,
+      d: -p.d
+    } : {
+      k: key,
+      d: 1
+    }),
+    className: `inline-flex items-center gap-0.5 rounded px-1 hover:bg-indigo-50 ${colSort.k === key ? 'text-indigo-700' : ''}`
+  }, label, ce("span", {
+    className: `text-[10px] ${colSort.k === key ? 'text-indigo-700' : 'text-slate-400'}`
+  }, colSort.k === key ? colSort.d > 0 ? '▲' : '▼' : '⇅'));
   const renderMarkBar = () => ce("div", {
     "data-att-mark-bar": "1",
     className: "flex flex-wrap items-center gap-2 p-2 rounded-xl bg-sky-50 border border-sky-200"
@@ -9051,16 +9238,35 @@ const AttendanceBook = ({
     "data-att-csv": "1",
     onClick: csvSheet,
     className: "px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-extrabold"
-  }, "📥 엑셀(CSV)"), gCid && ce("button", {
+  }, "📥 저장하기"), gCid && ce("button", {
     type: "button",
     "data-att-class-reset": "1",
     onClick: () => setRosterDlg({
       kind: 'reset'
     }),
     className: "px-3 py-1.5 rounded-lg bg-white border border-rose-200 text-rose-700 hover:bg-rose-50 text-xs font-extrabold"
-  }, "🗑️ 출석부 지우기")), renderSortBar('sheet'), gCid && renderMarkBar(), ce("p", {
+  }, "🗑️ 출석부 지우기")), ce("div", {
+    className: "flex flex-wrap items-center gap-2",
+    "data-att-memo-search": "1"
+  }, ce("span", {
+    className: "text-xs font-black text-slate-500"
+  }, "찾기"), ce("input", {
+    type: "search",
+    value: memoQ,
+    "data-att-memo-q": "1",
+    onChange: e => setMemoQ(e.target.value),
+    placeholder: "🔎 메모(기록) 내용으로 찾기",
+    className: "w-56 px-3 py-1.5 rounded-lg border border-slate-300 text-xs font-bold focus:outline-none focus:border-indigo-500"
+  }), mq ? ce("button", {
+    type: "button",
+    onClick: () => setMemoQ(''),
+    className: "px-2 py-1 rounded-lg bg-slate-100 hover:bg-slate-200 text-xs font-extrabold"
+  }, "지우기") : null, mq ? ce("span", {
+    "data-att-memo-hits": "1",
+    className: "text-xs font-bold text-indigo-700"
+  }, `'${mq}'가 들어간 메모가 있는 학생 ${shownRows.length}명`, noteHits.length ? ` · 수업 기록 ${noteHits.length}개 (${noteHits.map(m => attDayLabel(m.day || attDayOf(m.at))).join(', ')})` : '') : null), gCid && renderMarkBar(), ce("p", {
     className: "text-xs font-bold text-slate-500"
-  }, groupName(gk), " · 수업한 날 ", dayCols.length, "일 · 학생 ", sheetRows.length, "명 · 이 기간 메모가 있는 학생 ", sheetRows.filter(r => memoCountIn(r.sid)).length, "명(노란 줄). 날짜 제목을 누르면 그날 수업 기록을 써요. 학생 칸 위쪽은 출결, 아래 ✎는 그날 메모예요(메모가 있으면 📝). 이름을 누르면 그 학생의 입장 기록·출결·메모를 모두 봐요.", gCid && !rosterRows.length ? ' [📋 명렬표 편집]에서 명단을 넣으면 들어오지 않은 학생도 보여요.' : ''), ce("div", {
+  }, groupName(gk), " · 수업한 날 ", dayCols.length, "일 · 학생 ", sheetRows.length, "명 · 이 기간 메모가 있는 학생 ", sheetRows.filter(r => memoCountIn(r.sid)).length, "명(이름 옆 📝). 머리줄의 ⇅를 누르면 그 열로 정렬해요. 날짜 제목을 누르면 그날 수업 기록을 써요. 학생 칸 위쪽은 출결, 아래 ✎는 그날 메모예요. 이름을 누르면 그 학생의 입장 기록·출결·메모를 모두 봐요.", gCid && !rosterRows.length ? ' [📋 명렬표 편집]에서 명단을 넣으면 들어오지 않은 학생도 보여요.' : ''), ce("div", {
     "data-att-sheet-wrap": "1",
     className: "overflow-auto rounded-xl border border-slate-200",
     style: {
@@ -9079,7 +9285,7 @@ const AttendanceBook = ({
     key: h,
     className: "px-2 py-2 text-left font-black text-slate-600 whitespace-nowrap",
     style: attStickyHead(h)
-  }, h)), dayCols.map(c => {
+  }, h === '순번' ? sortBtn('seq', h) : h === '학번' ? sortBtn('sid', h) : h === '이름' ? sortBtn('name', h) : h)), dayCols.map(c => {
     const nt = dayNote(c.day);
     const def = noteDefault(c);
     return ce("th", {
@@ -9104,18 +9310,18 @@ const AttendanceBook = ({
       className: "block text-[10px] font-bold text-sky-600"
     }, "추가한 날"), ce("span", {
       className: `block text-[10px] font-bold truncate ${nt || def ? 'text-indigo-700' : 'text-slate-300'}`
-    }, nt || def ? `🗒️ ${String(nt ? nt.text : def).slice(0, 6)}` : '+ 수업 기록')));
+    }, nt || def ? `🗒️ ${String(nt ? nt.text : def).slice(0, 6)}` : '+ 수업 기록')), sortBtn(c.key, ''));
   }), ce("th", {
     className: "px-2 py-2 font-black text-slate-600 whitespace-nowrap text-center",
     style: attStickyHead('')
-  }, "출석"))), ce("tbody", null, shownRows.length === 0 && sheetQ.trim() ? ce("tr", null, ce("td", {
+  }, sortBtn('cnt', '출석')))), ce("tbody", null, shownRows.length === 0 && mq ? ce("tr", null, ce("td", {
     colSpan: 6 + dayCols.length,
     className: "px-3 py-3 text-xs font-bold text-slate-400"
-  }, "'", sheetQ.trim(), "'에 맞는 학생이 없어요.")) : null, shownRows.map(r => ce("tr", {
+  }, "'", mq, "'가 들어간 메모가 있는 학생이 없어요.")) : null, shownRows.map(r => ce("tr", {
     key: r.sid,
     "data-att-row": r.sid,
     "data-att-has-memo": memoCountIn(r.sid) ? '1' : undefined,
-    className: `border-t border-slate-100 ${r.out ? 'text-slate-400' : ''} ${memoCountIn(r.sid) ? 'bg-amber-50' : 'bg-white'}`
+    className: `border-t border-slate-100 bg-white ${r.out ? 'text-slate-400' : ''}`
   }, ce("td", {
     className: "px-2 py-1.5 font-bold whitespace-nowrap text-slate-500"
   }, subjOf), ce("td", {
@@ -9243,8 +9449,8 @@ const AttendanceBook = ({
         times: ts,
         text: mm ? mm.text : ''
       }),
-      className: `flex items-center justify-center w-full h-4 rounded text-[10px] leading-none ${mm ? 'bg-amber-100 text-amber-900 font-black' : 'text-slate-300 hover:bg-indigo-50'}`
-    }, mm ? "📝" : "✎")));
+      className: "flex items-center justify-center w-full h-4 rounded text-[10px] leading-none text-slate-300 hover:bg-indigo-50"
+    }, "✎")));
   }), ce("td", {
     className: "px-2 py-1.5 text-center font-black text-slate-700 whitespace-nowrap"
   }, presentCount(r.sid), "/", dayCols.length))))))));
@@ -10074,12 +10280,7 @@ const AttendanceBook = ({
     type: "button",
     onClick: () => openMemo(sel.sid, sel.name, ''),
     className: "px-3 py-1.5 rounded-lg bg-amber-500 hover:bg-amber-600 text-white text-xs font-extrabold"
-  }, "📝 메모 쓰기"), ce("button", {
-    type: "button",
-    "data-att-student-save": "1",
-    onClick: saveStudent,
-    className: "px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-extrabold"
-  }, "📥 학생 기록 저장(엑셀)")), ce("div", {
+  }, "📝 메모 쓰기")), ce("div", {
     className: "grid grid-cols-1 sm:grid-cols-2 gap-3"
   }, ce("div", {
     className: "rounded-2xl border border-slate-200 p-3 bg-slate-50"
