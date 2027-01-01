@@ -3893,7 +3893,7 @@ const SurveyRunner = ({
 };
 const CLASSPLAY_FIREBASE_CONFIG = null;
 const CP_STUDENT_APP = true;
-const APP_VERSION = 104;
+const APP_VERSION = 105;
 const STUDENT_CFG_KEY = 'cp_student_cfg_v1';
 const FB_CFG_KEY = 'cp_fb_config_v1';
 const PUBLIC_URL_KEY = 'cp_public_url_v1';
@@ -5577,7 +5577,7 @@ const quizResponseGroups = (content, students) => {
     none
   };
 };
-// ── 104판: 출석부함 ─────────────────────────────────────────────
+// ── 105판: 출석부함 ─────────────────────────────────────────────
 // 학생이 수업방에 들어오면 학생 기기가 room_{방코드}_attendance 에 입장 날짜·시각을 한 줄 남긴다.
 // 교사용은 그 기록과 접속 학생 목록을 이 기기(IndexedDB)의 출석부함에 모은다 (수업방 = 수업 한 번, 방의 학년·학급 = 학급).
 // 교사 메모는 학생 개인 정보라 서버(누구나 읽을 수 있는 경로)에 올리지 않고 이 기기에만 저장한다.
@@ -6260,7 +6260,7 @@ const attStudentEntry = (sdk, db, appId, room, sid, name, info) => {
       grade: String(i.grade || ''),
       classNum: String(i.classNum || ''),
       cid: String(i.cid || ''),
-      v: 104
+      v: 105
     };
     const ref = sdk.doc(db, 'artifacts', appId, 'public', 'data', `room_${room}_attendance`, `${sid}_${at}`);
     Promise.resolve(sdk.setDoc(ref, rec)).then(() => {
@@ -27218,22 +27218,39 @@ service cloud.firestore {
       const teamBlock = (t, i) => `<div style="border:1px solid #bae6fd;border-radius:10px;padding:8px 10px;margin:0 0 8px;"><div style="display:flex;justify-content:space-between;font-weight:900;font-size:${fs + 1}px;"><span>${i + 1}. ${htmlEsc(t.name)}</span><span style="color:#0369a1;">평균 ${t.total}점</span></div><table style="width:100%;border-collapse:collapse;font-size:${fs - 1}px;margin-top:4px;">${t.members.map(m => `<tr><td style="padding:2px 4px;font-weight:800;">${htmlEsc(m.name)}</td><td style="padding:2px 4px;color:#64748b;">${htmlEsc(m.sid)}</td><td style="padding:2px 4px;text-align:right;font-weight:900;">${m.total}점</td></tr>`).join('')}</table></div>`;
       const html = `<div style="width:1500px;box-sizing:border-box;padding:24px;background:#fff;color:#0f172a;font-family:'Malgun Gothic','Apple SD Gothic Neo',sans-serif;">` + `<div style="font-size:26px;font-weight:900;">🏆 오늘의 순위 <span style="font-size:18px;color:#059669;">${htmlEsc(cls)}</span></div>` + `<div style="font-size:13px;color:#64748b;margin:4px 0 12px;">${dateTxt} · 참여 ${list.length}명 · 누적 점수 순 · 활동: ${ACT_ABBR.map(([g]) => `${actIconSvgHtml(g, 13, '#475569')}&nbsp;${htmlEsc((GAME_TEMPLATES[g] || {}).title || g)}`).join(' &nbsp; ')}</div>` + `<div style="display:flex;gap:20px;align-items:flex-start;">` + `<div style="flex:1.3;"><div style="font-size:18px;font-weight:900;margin:0 0 6px;color:#b45309;">👤 개인 순위</div>${table(list)}</div>` + `<div style="flex:1;"><div style="font-size:18px;font-weight:900;margin:0 0 6px;color:#0369a1;">👥 모둠 순위 <span style="font-size:12px;color:#64748b;">(모둠 평균 점수 높은 순)</span></div>${teamsAvg.length ? teamsAvg.map(teamBlock).join('') : '<div style="color:#94a3b8;font-size:14px;">모둠 편성 기록 없음</div>'}</div>` + `</div></div>`;
       const fileBase = `오늘의순위_${fileSafe(cls || '수업')}_${d.getFullYear()}${p2(d.getMonth() + 1)}${p2(d.getDate())}`;
-      const allRuns = Array.isArray(roomData === null || roomData === void 0 ? void 0 : roomData.gameRuns) ? roomData.gameRuns : [];
+      const allRuns = (() => {
+        const base = cloneRuns(roomData);
+        const k = String(roomData && roomData.questionId || '');
+        if (!k || !roomData || !ACT_TYPES.includes(roomData.gameType) || roomData.content && roomData.content.survey) return base;
+        const now = actAnswersOf(students);
+        return base.map(r => ({
+          ...r,
+          items: (r.items || []).map(it => it.key === k ? {
+            ...it,
+            answers: {
+              ...(it.answers || {}),
+              ...now
+            }
+          } : it)
+        }));
+      })();
       const runOfP = p => allRuns.find(r => r && r.id === p.rid) || null;
       const contentPageOf = async p => {
         const run = runOfP(p);
         if (!run || !Array.isArray(run.items) || !run.items.length) return null;
         const topic = String(((run.items[0] || {}).act || {}).topic || '').trim();
         if (p.g === 'wordcloud') {
+          const cl0 = run.items.map(it => ({
+            question: (it.act || {}).question || it.title || '',
+            words: wcFreqOf(Object.values(it.answers || {}))
+          }));
+          const arcRec = cl0.some(c => c.words.length) ? null : readArchive().find(r => r && r.id === String(roomCode || '').toUpperCase() + ':' + run.id);
           return cloudHtmlOf({
             gameType: 'wordcloud',
             topic,
             classLabel: cls,
             startedAt: run.startedAt,
-            cloud: run.items.map(it => ({
-              question: (it.act || {}).question || it.title || '',
-              words: wcFreqOf(Object.values(it.answers || {}))
-            }))
+            cloud: arcRec ? cloudOfRec(arcRec) : cl0
           });
         }
         if (p.g === 'board') {
@@ -27654,6 +27671,7 @@ service cloud.firestore {
     const awardedHere = ids.filter(id => awarded.has(id));
     const hasBonusEntry = (Array.isArray(roomData === null || roomData === void 0 ? void 0 : roomData.hintBonuses) ? roomData.hintBonuses : []).some(b => String(b.qid) === qId && b.word === m.word);
     const allAwarded = ids.length > 0 && awardedHere.length === ids.length;
+    const bonusPtsHere = (Array.isArray(roomData === null || roomData === void 0 ? void 0 : roomData.hintBonuses) ? roomData.hintBonuses : []).filter(b => String(b.qid) === qId && b.word === m.word).map(b => Number(b.pts) || 0).filter(n => n > 0).sort((a, b) => b - a)[0] || 2;
     return React.createElement("div", {
       className: "fixed inset-0 z-[290] bg-slate-900/70 backdrop-blur-xs flex items-center justify-center p-4",
       onClick: () => setBonusConfirmModal(null)
@@ -27704,7 +27722,7 @@ service cloud.firestore {
       type: "button",
       onClick: () => revokeHintBonus(m),
       className: "py-3 rounded-xl text-white font-black text-sm shadow-md bg-rose-500 hover:bg-rose-600"
-    }, "가산점 취소 (−3점)") : React.createElement("button", {
+    }, "가산점 취소 (−", bonusPtsHere, "점)") : React.createElement("button", {
       type: "button",
       disabled: selected.length === 0,
       onClick: () => confirmGrantHintBonus({
@@ -27716,7 +27734,7 @@ service cloud.firestore {
       type: "button",
       onClick: () => revokeHintBonus(m),
       className: "mt-2.5 w-full py-2.5 rounded-xl border-2 border-rose-300 text-rose-600 hover:bg-rose-50 font-extrabold text-sm"
-    }, "이 힌트로 준 가산점 취소 (⭐ ", awardedHere.length, "명, −2점씩)")));
+    }, "이 힌트로 준 가산점 취소 (⭐ ", awardedHere.length, "명, −", bonusPtsHere, "점씩)")));
   };
   const renderEndedHintReview = () => {
     const history = (Array.isArray(roomData === null || roomData === void 0 ? void 0 : roomData.questionHistory) ? roomData.questionHistory : []).filter(h => h.gameType === 'do_you_know');
