@@ -3893,7 +3893,7 @@ const SurveyRunner = ({
 };
 const CLASSPLAY_FIREBASE_CONFIG = null;
 const CP_STUDENT_APP = true;
-const APP_VERSION = 101;
+const APP_VERSION = 102;
 const STUDENT_CFG_KEY = 'cp_student_cfg_v1';
 const FB_CFG_KEY = 'cp_fb_config_v1';
 const PUBLIC_URL_KEY = 'cp_public_url_v1';
@@ -4296,6 +4296,9 @@ const cpGuard = (raw, ref, fn) => {
   }
   return go();
 };
+// 102판: 도전 시간 0은 '제한 없음' (선생님이 바꾸거나 끝낼 때까지, 8시간으로 둬요)
+const cpDykMs = d => d > 0 ? d * 1000 : 8 * 3600 * 1000;
+const cpDykNoLimit = sec => sec > 6 * 3600;
 const fbWrapSdk = raw => {
   if (!raw || raw.__cpWrapped) return raw;
   const writeRoom = async (ref, data, opt, kind) => {
@@ -5574,7 +5577,7 @@ const quizResponseGroups = (content, students) => {
     none
   };
 };
-// ── 101판: 출석부함 ─────────────────────────────────────────────
+// ── 102판: 출석부함 ─────────────────────────────────────────────
 // 학생이 수업방에 들어오면 학생 기기가 room_{방코드}_attendance 에 입장 날짜·시각을 한 줄 남긴다.
 // 교사용은 그 기록과 접속 학생 목록을 이 기기(IndexedDB)의 출석부함에 모은다 (수업방 = 수업 한 번, 방의 학년·학급 = 학급).
 // 교사 메모는 학생 개인 정보라 서버(누구나 읽을 수 있는 경로)에 올리지 않고 이 기기에만 저장한다.
@@ -6246,7 +6249,7 @@ const attStudentEntry = (sdk, db, appId, room, sid, name, info) => {
       grade: String(i.grade || ''),
       classNum: String(i.classNum || ''),
       cid: String(i.cid || ''),
-      v: 101
+      v: 102
     };
     const ref = sdk.doc(db, 'artifacts', appId, 'public', 'data', `room_${room}_attendance`, `${sid}_${at}`);
     Promise.resolve(sdk.setDoc(ref, rec)).then(() => {
@@ -13630,6 +13633,7 @@ function App() {
         runId: opts.qset.runId
       } : {}),
       controlRequest: null,
+      dykHalt: null,
       status: 'active',
       revealAnswer: false,
       endTime: endTime,
@@ -13642,7 +13646,7 @@ function App() {
       volunteers: [],
       streakStudentId: pendingChallenger ? pendingChallenger.studentId : keepStreak ? keepStreakId || null : null,
       streakScore: keepStreak ? (roomData === null || roomData === void 0 ? void 0 : roomData.streakScore) || 0 : 0,
-      challengerEndTime: pendingChallenger ? newQuestionId + challengerDuration * 1000 : keepStreak ? keepEnd || null : null,
+      challengerEndTime: pendingChallenger ? newQuestionId + cpDykMs(challengerDuration) : keepStreak ? keepEnd || null : null,
       challengeLog: nextChallengeLog,
       challengeAnswerLog: pendingChallenger || opts.resetChallenge ? [] : Array.isArray(roomData === null || roomData === void 0 ? void 0 : roomData.challengeAnswerLog) ? roomData.challengeAnswerLog : [],
       challengeOwner: opts.resetChallenge ? null : pendingChallenger ? {
@@ -13689,6 +13693,7 @@ function App() {
           } : {}),
           gameRuns: nextRuns,
           controlRequest: null,
+          dykHalt: null,
           status: 'active',
           revealAnswer: false,
           endTime: endTime,
@@ -13884,6 +13889,10 @@ function App() {
   const updatePickedStudentInRoom = async (targetStudentObj, extraRoomFields = {}) => {
     var _roomData$pickedStude, _roomData$content4, _roomData$content5;
     if (!roomCode || !roomData) return;
+    if (targetStudentObj && roomData.dykHalt) extraRoomFields = {
+      dykHalt: null,
+      ...extraRoomFields
+    };
     if (targetStudentObj && roomData.gameEnded) {
       showToast('활동이 종료되었습니다. 다시 하려면 [🔄 처음부터 다시]나 출제 버튼을 눌러 주세요.', 'info');
       return;
@@ -13893,7 +13902,7 @@ function App() {
     const isNewStudent = nextPickedId && prevPickedId !== nextPickedId;
     const nextStreakId = nextPickedId;
     const nextStreakScore = isNewStudent ? 0 : roomData.streakScore || 0;
-    const nextChallengerEnd = !nextPickedId ? null : isNewStudent || !roomData.challengerEndTime ? nowMs() + challengerDuration * 1000 : roomData.challengerEndTime;
+    const nextChallengerEnd = !nextPickedId ? null : isNewStudent || !roomData.challengerEndTime ? nowMs() + cpDykMs(challengerDuration) : roomData.challengerEndTime;
     const timerExpired = !!isNewStudent && (roomData.isTimerPaused || !roomData.endTime || nowMs() >= roomData.endTime);
     if (isNewStudent && roomData.gameType === 'do_you_know' && (roomData.status !== 'active' || !((_roomData$content4 = roomData.content) !== null && _roomData$content4 !== void 0 && _roomData$content4.keyword) || timerExpired)) {
       const pendingRoom = {
@@ -15602,16 +15611,30 @@ function App() {
   endChallengerRef.current = expectSid => {
     const p = roomData === null || roomData === void 0 ? void 0 : roomData.pickedStudent;
     if (expectSid !== undefined && (!p || String(p.studentId) !== String(expectSid))) return;
+    // 102판: 도전이 끝나면 제시어 시간과 힌트 쓰기를 멈추고, 새 도전자를 정할 때까지 모든 화면에 "도전이 끝났어요"를 띄워 둬요
+    const rr0 = roomData || {};
+    const byTime = !!(rr0.challengerEndTime && nowMs() + 1500 >= rr0.challengerEndTime);
+    const frozen0 = rr0.isTimerPaused ? rr0.pausedRemainingSeconds || 0 : Math.max(0, Math.ceil(((rr0.endTime || nowMs()) - nowMs()) / 1000));
+    const haltMsg = p ? `${byTime ? '⏱️ 도전 시간이 끝났어요' : '🏁 도전이 끝났어요'}. ${p.name} 도전자 ${rr0.streakScore || 0}점! 다음 도전자를 정해 주세요.` : '';
     updatePickedStudentInRoom(null, {
       challengerEndTime: null,
       volunteerOpen: false,
+      ...(p && rr0.gameType === 'do_you_know' && !rr0.gameEnded && rr0.status === 'active' ? {
+        isTimerPaused: true,
+        pausedRemainingSeconds: frozen0,
+        revealAnswer: true,
+        dykHalt: {
+          t: nowMs(),
+          msg: haltMsg
+        }
+      } : {}),
       challengeLog: ((roomData === null || roomData === void 0 ? void 0 : roomData.challengeLog) || []).map(e => e.ok === null ? {
         ...e,
         ok: false
       } : e),
       ...(p ? {
         screenNotice: {
-          msg: `⏱️ 도전 시간이 끝났어요. ${p.name} 도전자 ${(roomData === null || roomData === void 0 ? void 0 : roomData.streakScore) || 0}점! 다음 도전자를 정해 주세요.`,
+          msg: haltMsg,
           t: nowMs()
         }
       } : {})
@@ -16400,7 +16423,7 @@ function App() {
       }
       setIf(ses.qRun, setQRun);
       setIf(ses.wordCloudDuration, setWordCloudDuration);
-      if (typeof ses.challengerDuration === 'number') setChallengerDuration(Math.min(1800, Math.max(60, Math.round(ses.challengerDuration / 60) * 60)));
+      if (typeof ses.challengerDuration === 'number') setChallengerDuration(ses.challengerDuration === 0 ? 0 : Math.min(1800, Math.max(60, Math.round(ses.challengerDuration / 60) * 60)));
       if (typeof ses.holeAnsSec === 'number') setHoleAnsSec(Math.min(300, Math.max(10, ses.holeAnsSec)));
       if (typeof ses.holeGameSec === 'number') setHoleGameSec(Math.min(1800, Math.max(0, ses.holeGameSec)));
       if (typeof ses.srDuration === 'number') setSrDuration(Math.min(1800, Math.max(60, Math.round(ses.srDuration / 60) * 60)));
@@ -20769,6 +20792,38 @@ function App() {
     toastCaptureRef.current = null;
     if (errs.length) sendNotice(errs[0] + ' (교사 화면에서 준비해 주세요)');
   };
+  const dykHaltOn = !!(roomData && roomData.gameType === 'do_you_know' && roomData.dykHalt && !roomData.pickedStudent && roomData.status === 'active' && !roomData.gameEnded);
+  const dykWarnOn = !!(roomData && roomData.gameType === 'do_you_know' && roomData.pickedStudent && roomData.challengerEndTime && !roomData.gameEnded && challengerRemaining > 0 && challengerRemaining <= 10);
+  const renderDykScreenNotice = () => dykHaltOn ? React.createElement("div", {
+    "data-dyk-halt": "screen",
+    className: "fixed inset-x-0 z-40 flex justify-center pointer-events-none px-6",
+    style: {
+      top: 96
+    }
+  }, React.createElement("div", {
+    className: "px-8 py-5 rounded-3xl bg-rose-600 text-white text-3xl font-black shadow-2xl text-center"
+  }, roomData.dykHalt.msg || '🏁 도전이 끝났어요. 다음 도전자를 정해 주세요.')) : dykWarnOn ? React.createElement("div", {
+    "data-dyk-warn": "screen",
+    className: "fixed inset-x-0 z-40 flex justify-center pointer-events-none px-6",
+    style: {
+      top: 96
+    }
+  }, React.createElement("div", {
+    className: "px-8 py-6 rounded-3xl bg-rose-600 text-white font-black shadow-2xl text-center"
+  }, React.createElement("div", {
+    className: "text-2xl"
+  }, "⏱️ 도전 마감까지"), React.createElement("div", {
+    className: "text-7xl tabular-nums"
+  }, challengerRemaining, "초"))) : null;
+  const renderDykTeacherNote = () => dykHaltOn ? React.createElement("div", {
+    "data-dyk-halt": "teacher",
+    className: "p-3 rounded-xl bg-rose-50 border-2 border-rose-300 text-sm font-extrabold text-rose-700"
+  }, roomData.dykHalt.msg || '🏁 도전이 끝났어요.', " [랜덤 추첨]·[자원하기 모집]·[지목하기]로 다음 도전자를 정한 뒤 [▶ 다음 제시어]를 눌러 주세요.") : dykWarnOn ? React.createElement("div", {
+    "data-dyk-warn": "teacher",
+    className: "p-3 rounded-xl bg-rose-600 text-white text-center font-black"
+  }, "⏱️ 도전 마감까지 ", React.createElement("span", {
+    className: "text-2xl tabular-nums"
+  }, challengerRemaining), "초") : null;
   const seenNoticeRef = useRef('');
   useEffect(() => {
     const n = roomData === null || roomData === void 0 ? void 0 : roomData.screenNotice;
@@ -28750,7 +28805,7 @@ service cloud.firestore {
     const pickedId = roomData !== null && roomData !== void 0 && roomData.pickedStudent ? String(roomData.pickedStudent.studentId) : '';
     return React.createElement("div", {
       className: "min-h-screen bg-slate-950 text-white flex flex-col"
-    }, renderToast(), renderBonusModal(), renderEndMenu(), renderCloseConfirm(), renderFinalRanking(), renderScoreBoard(), renderTeamModal(), React.createElement("header", {
+    }, renderToast(), renderBonusModal(), renderEndMenu(), renderCloseConfirm(), renderFinalRanking(), renderScoreBoard(), renderTeamModal(), renderDykScreenNotice(), React.createElement("header", {
       className: "border-b border-slate-800 px-6 py-4 flex items-center justify-between bg-slate-900/80"
     }, renderScreenTitle(roomData === null || roomData === void 0 ? void 0 : roomData.gameType), React.createElement("div", {
       className: "flex items-center gap-4"
@@ -28765,7 +28820,7 @@ service cloud.firestore {
       className: "text-sm font-bold"
     }, "도전 마감"), React.createElement("span", {
       className: "text-3xl font-black tabular-nums"
-    }, fmtMMSS(challengerRemaining))), (roomData === null || roomData === void 0 ? void 0 : roomData.gameType) === 'do_you_know' && React.createElement("div", {
+    }, cpDykNoLimit(challengerRemaining) ? '제한 없음' : fmtMMSS(challengerRemaining))), (roomData === null || roomData === void 0 ? void 0 : roomData.gameType) === 'do_you_know' && React.createElement("div", {
       role: roomData.gameEnded ? 'button' : undefined,
       "data-close-students": roomData.gameEnded ? '1' : undefined,
       title: roomData.gameEnded ? '클릭하면 학생 접속을 종료해요 (이 방에는 다시 들어올 수 없어요)' : undefined,
@@ -29401,17 +29456,20 @@ service cloud.firestore {
       className: "flex items-center gap-2 font-bold text-sm"
     }, React.createElement(Icons.Clock, {
       className: "w-5 h-5 text-amber-400"
-    }), React.createElement("span", null, roomData !== null && roomData !== void 0 && roomData.gameEnded ? '활동 종료' : roomData !== null && roomData !== void 0 && roomData.isTimerPaused ? '정답 판정 완료 (타이머 정지)' : isWordCloudInputLocked ? '힌트 입력 시간 종료' : '남은 입력 시간')), React.createElement("div", {
+    }), React.createElement("span", null, roomData !== null && roomData !== void 0 && roomData.gameEnded ? '활동 종료' : roomData !== null && roomData !== void 0 && roomData.isTimerPaused ? dykHaltOn ? '도전 끝 (타이머 정지)' : '정답 판정 완료 (타이머 정지)' : isWordCloudInputLocked ? '힌트 입력 시간 종료' : '남은 입력 시간')), React.createElement("div", {
       className: `text-2xl font-black tabular-nums ${roomData !== null && roomData !== void 0 && roomData.isTimerPaused ? 'text-emerald-700' : isWordCloudInputLocked ? 'text-rose-600' : remainingSeconds <= 5 ? 'text-rose-600' : 'text-amber-400'}`
     }, remainingSeconds, "초")), (roomData === null || roomData === void 0 ? void 0 : roomData.gameEnded) && React.createElement("div", {
       className: "p-4 rounded-2xl bg-slate-900 text-white text-center font-black shadow-md"
-    }, "🏁 활동이 끝났어요! 스크린에서 결과와 순위를 확인하세요. (내 점수 ", myStudentRecord.totalScore || 0, "점)"), amIPicked ? React.createElement("div", {
+    }, "🏁 활동이 끝났어요! 스크린에서 결과와 순위를 확인하세요. (내 점수 ", myStudentRecord.totalScore || 0, "점)"), dykHaltOn && React.createElement("div", {
+      "data-dyk-halt": "student",
+      className: "p-4 rounded-2xl bg-rose-600 text-white text-center font-black shadow-md"
+    }, "🏁 도전이 끝났어요. 선생님이 다음 도전자를 정할 때까지 기다려 주세요."), amIPicked ? React.createElement("div", {
       className: "space-y-3"
     }, React.createElement("div", {
       className: "p-4 rounded-2xl bg-amber-400 text-slate-950 font-black text-center shadow-md"
     }, "🎯 내가 정답 도전자! 스크린의 힌트를 보고 정답을 입력하세요.", React.createElement("div", {
       className: "text-sm mt-1 tabular-nums"
-    }, roomData !== null && roomData !== void 0 && roomData.challengerEndTime ? challengerRemaining > 0 ? `도전 마감까지 ${fmtMMSS(challengerRemaining)}` : '도전 시간 종료' : '', " · 내 점수 ", myStudentRecord.totalScore || 0, "점")), myStudentRecord.challengeResult && myStudentRecord.challengeResult.ok === false && myStudentRecord.challengeResult.qid === String(roomData === null || roomData === void 0 ? void 0 : roomData.questionId) && React.createElement("div", {
+    }, roomData !== null && roomData !== void 0 && roomData.challengerEndTime ? challengerRemaining > 0 ? cpDykNoLimit(challengerRemaining) ? '도전 시간 제한 없음' : `도전 마감까지 ${fmtMMSS(challengerRemaining)}` : '도전 시간 종료' : '', " · 내 점수 ", myStudentRecord.totalScore || 0, "점")), myStudentRecord.challengeResult && myStudentRecord.challengeResult.ok === false && myStudentRecord.challengeResult.qid === String(roomData === null || roomData === void 0 ? void 0 : roomData.questionId) && React.createElement("div", {
       className: "p-3 rounded-2xl bg-rose-50 border-2 border-rose-300 text-center text-sm font-extrabold text-rose-700"
     }, "❌ 오답이에요. 다시 도전해 보세요!"), !(roomData !== null && roomData !== void 0 && roomData.challengerEndTime) ? React.createElement("div", {
       className: "p-3 rounded-2xl bg-amber-50 border-2 border-amber-300 text-center text-sm font-extrabold text-amber-800"
@@ -29861,7 +29919,7 @@ service cloud.firestore {
     className: "block text-xs font-bold text-slate-600 mb-1.5"
   }, "도전 마감 시간 (1분씩 조절)"), React.createElement("div", {
     "data-dyk-duration": "1"
-  }, React.createElement(DurationPicker, {
+  }, challengerDuration > 0 ? React.createElement(DurationPicker, {
     value: challengerDuration,
     onChange: setChallengerDuration,
     presets: SRACE_DURATIONS,
@@ -29869,7 +29927,15 @@ service cloud.firestore {
     min: 60,
     max: 1800,
     tone: "amber"
-  })))), React.createElement("div", {
+  }) : React.createElement("div", {
+    "data-dyk-nolimit-on": "1",
+    className: "px-3 py-2 rounded-xl border-2 border-amber-300 bg-amber-50 text-sm font-black text-amber-800"
+  }, "⏳ 제한 없음 · 선생님이 다른 학생을 뽑거나 끝낼 때까지"), React.createElement("button", {
+    type: "button",
+    "data-dyk-nolimit": "1",
+    onClick: () => setChallengerDuration(d => d > 0 ? 0 : 180),
+    className: "mt-1.5 px-3 py-1.5 rounded-lg border border-amber-300 bg-white text-amber-800 text-xs font-extrabold hover:bg-amber-50"
+  }, challengerDuration > 0 ? "⏳ 제한 없음으로 바꾸기" : "⏱️ 시간 정하기")))), React.createElement("div", {
     className: "space-y-2 pt-1"
   }, React.createElement("span", {
     className: "text-xs font-black text-slate-800 flex items-center gap-1.5"
@@ -30185,7 +30251,12 @@ service cloud.firestore {
     style: QSET_TYPES.includes(selectedGameType) || selectedGameType === 'bingo_game' ? {
       display: 'none'
     } : undefined
-  }, React.createElement("button", {
+  }, selectedGameType === 'do_you_know' && renderDykTeacherNote(), React.createElement("button", {
+    disabled: selectedGameType === 'do_you_know' && dykHaltOn,
+    style: selectedGameType === 'do_you_know' && dykHaltOn ? {
+      opacity: 0.45,
+      cursor: 'not-allowed'
+    } : undefined,
     "data-publish-btn": selectedGameType === 'bingo_game' ? undefined : '1',
     onClick: () => selectedGameType === 'board' ? handleBoardSend() : publishQuestionToStudents(),
     className: startBtnCls(selectedGameType)
