@@ -3885,7 +3885,7 @@ const SurveyRunner = ({
 };
 const CLASSPLAY_FIREBASE_CONFIG = null;
 const CP_STUDENT_APP = true;
-const APP_VERSION = 97;
+const APP_VERSION = 98;
 const STUDENT_CFG_KEY = 'cp_student_cfg_v1';
 const FB_CFG_KEY = 'cp_fb_config_v1';
 const PUBLIC_URL_KEY = 'cp_public_url_v1';
@@ -5566,7 +5566,7 @@ const quizResponseGroups = (content, students) => {
     none
   };
 };
-// ── 97판: 출석부함 ─────────────────────────────────────────────
+// ── 98판: 출석부함 ─────────────────────────────────────────────
 // 학생이 수업방에 들어오면 학생 기기가 room_{방코드}_attendance 에 입장 날짜·시각을 한 줄 남긴다.
 // 교사용은 그 기록과 접속 학생 목록을 이 기기(IndexedDB)의 출석부함에 모은다 (수업방 = 수업 한 번, 방의 학년·학급 = 학급).
 // 교사 메모는 학생 개인 정보라 서버(누구나 읽을 수 있는 경로)에 올리지 않고 이 기기에만 저장한다.
@@ -6238,7 +6238,7 @@ const attStudentEntry = (sdk, db, appId, room, sid, name, info) => {
       grade: String(i.grade || ''),
       classNum: String(i.classNum || ''),
       cid: String(i.cid || ''),
-      v: 97
+      v: 98
     };
     const ref = sdk.doc(db, 'artifacts', appId, 'public', 'data', `room_${room}_attendance`, `${sid}_${at}`);
     Promise.resolve(sdk.setDoc(ref, rec)).then(() => {
@@ -8719,7 +8719,7 @@ const AttendanceBook = ({
     className: btn(markCol && markCol.key === c.key)
   }, colLabel(c))), ce("span", {
     className: "text-xs font-bold text-sky-800"
-  }, markCol ? `${colLabel(markCol)} 칸이 파랗게 표시됐어요. 학생 칸 위쪽을 누르면 결과·지각·조퇴·출석인정·기타를 적고, 적힌 기록을 누르면 고치거나 지울 수 있어요. 아래쪽 [메모]는 메모 칸이에요.` : markDay ? '고른 날짜 칸을 만드는 중이에요.' : '수업한 날 칸은 언제든 학생 칸 위쪽을 눌러 출결을 적을 수 있어요. 수업하지 않은 날은 달력이나 [오늘]로 칸을 더해요.'), markDay && ce("button", {
+  }, markCol ? `${colLabel(markCol)} 칸이 파랗게 표시됐어요. 학생 칸 상자의 위쪽(출결)을 누르면 결과·지각·조퇴·출석인정·기타를 적고, 적힌 기록을 누르면 고치거나 지울 수 있어요. 점선 아래 [메모]는 메모 칸이에요.` : markDay ? '고른 날짜 칸을 만드는 중이에요.' : '학생 칸 상자의 위쪽은 출결, 점선 아래 [메모]는 메모예요. 수업한 날 칸은 언제든 위쪽을 눌러 출결을 적을 수 있어요. 수업하지 않은 날은 달력이나 [오늘]로 칸을 더해요.'), markDay && ce("button", {
     type: "button",
     "data-att-mark-end": "1",
     onClick: () => {
@@ -9158,18 +9158,22 @@ const AttendanceBook = ({
     }, attTimeOf(ts[0]))) : ce("span", {
       className: "text-slate-300"
     }, "·");
+    // 98판: 한 칸을 테두리 상자로 만들고, 위 칸(출결)과 점선 아래 칸(메모)을 위아래로 쌓아요
     return ce("td", {
       key: c.key,
-      className: `px-1 py-1 text-center whitespace-nowrap align-top ${marking ? 'bg-sky-50' : ''}`
+      className: "px-1 py-1 text-center whitespace-nowrap align-top"
+    }, ce("div", {
+      "data-att-cellbox": `${r.sid}@${c.key}`,
+      className: `w-14 flex flex-col rounded-md border overflow-hidden ${marking ? 'border-sky-300 bg-sky-50' : 'border-slate-200 bg-white'}`
     }, gCid ? ce("button", {
       type: "button",
       "data-att-cellcol": `${r.sid}@${c.key}`,
       "data-att-mark": mk ? mk.k : undefined,
       title: [mk ? markText(mk) : '', ts.length ? `${attTimeOf(ts[0])}에 들어옴` : '들어온 기록 없음', mk ? '눌러서 출결 고치기·지우기' : '눌러서 출결 적기'].filter(Boolean).join(' · '),
       onClick: openMark,
-      className: `w-full px-1 py-0.5 rounded-lg hover:bg-sky-50 ${marking ? 'ring-1 ring-sky-300' : ''}`
+      className: "block w-full h-10 px-1 leading-tight hover:bg-sky-50"
     }, markFace) : ce("span", {
-      className: "block px-1 py-0.5"
+      className: "block w-full h-10 px-1 leading-tight"
     }, markFace), ce("button", {
       type: "button",
       "data-att-cell": `${r.sid}@${c.day}`,
@@ -9182,8 +9186,8 @@ const AttendanceBook = ({
         times: ts,
         text: mm ? mm.text : ''
       }),
-      className: `mt-0.5 w-full px-1 rounded-md text-[10px] font-bold ${mm ? 'bg-amber-100 border border-amber-300 text-amber-900' : 'text-slate-300 hover:bg-indigo-50 hover:text-indigo-600'}`
-    }, mm ? "📝 메모" : "메모"));
+      className: `block w-full px-1 border-t border-dashed border-slate-300 text-[10px] font-bold leading-tight ${mm ? 'bg-amber-100 text-amber-900' : 'text-slate-400 hover:bg-indigo-50'}`
+    }, mm ? "📝 메모" : "메모")));
   }), ce("td", {
     className: "px-2 py-1.5 text-center font-black text-slate-700 whitespace-nowrap"
   }, presentCount(r.sid), "/", dayCols.length))))))));
