@@ -3893,7 +3893,7 @@ const SurveyRunner = ({
 };
 const CLASSPLAY_FIREBASE_CONFIG = null;
 const CP_STUDENT_APP = false;
-const APP_VERSION = 100;
+const APP_VERSION = 101;
 const STUDENT_CFG_KEY = 'cp_student_cfg_v1';
 const FB_CFG_KEY = 'cp_fb_config_v1';
 const PUBLIC_URL_KEY = 'cp_public_url_v1';
@@ -5574,7 +5574,7 @@ const quizResponseGroups = (content, students) => {
     none
   };
 };
-// ── 100판: 출석부함 ─────────────────────────────────────────────
+// ── 101판: 출석부함 ─────────────────────────────────────────────
 // 학생이 수업방에 들어오면 학생 기기가 room_{방코드}_attendance 에 입장 날짜·시각을 한 줄 남긴다.
 // 교사용은 그 기록과 접속 학생 목록을 이 기기(IndexedDB)의 출석부함에 모은다 (수업방 = 수업 한 번, 방의 학년·학급 = 학급).
 // 교사 메모는 학생 개인 정보라 서버(누구나 읽을 수 있는 경로)에 올리지 않고 이 기기에만 저장한다.
@@ -6246,7 +6246,7 @@ const attStudentEntry = (sdk, db, appId, room, sid, name, info) => {
       grade: String(i.grade || ''),
       classNum: String(i.classNum || ''),
       cid: String(i.cid || ''),
-      v: 100
+      v: 101
     };
     const ref = sdk.doc(db, 'artifacts', appId, 'public', 'data', `room_${room}_attendance`, `${sid}_${at}`);
     Promise.resolve(sdk.setDoc(ref, rec)).then(() => {
@@ -9922,7 +9922,7 @@ const AttendanceBook = ({
     const re = rosterEdit;
     const cls = (book.classes || {})[gCid] || {};
     const parsed = attParseRosterText(re.text);
-    const list = attSortRoster(rosterRows, sortMode).filter(r => attRowMatch(r, sheetQ));
+    const list = attSortRoster(rosterRows, 'sid');
     return ce("div", {
       className: "fixed inset-0 z-[330] bg-slate-900/60 flex items-center justify-center p-4",
       onClick: e => {
@@ -9981,7 +9981,7 @@ const AttendanceBook = ({
         err: ''
       }),
       className: "px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-extrabold"
-    }, "＋ 추가")), re.imp ? renderImport() : null, renderSortBar('roster'), ce("div", {
+    }, "＋ 추가")), re.imp ? renderImport() : null, ce("div", {
       className: "overflow-x-auto rounded-xl border border-slate-200"
     }, ce("table", {
       className: "w-full text-xs"
@@ -10276,11 +10276,7 @@ const AttendanceBook = ({
     className: "text-xs font-bold text-slate-400"
   }, "(다른 이름으로도 들어옴: ", sel.names.filter(n => n !== sel.name).join(', '), ")"), ce("div", {
     className: "flex-1"
-  }), ce("button", {
-    type: "button",
-    onClick: () => openMemo(sel.sid, sel.name, ''),
-    className: "px-3 py-1.5 rounded-lg bg-amber-500 hover:bg-amber-600 text-white text-xs font-extrabold"
-  }, "📝 메모 쓰기")), ce("div", {
+  })), ce("div", {
     className: "grid grid-cols-1 sm:grid-cols-2 gap-3"
   }, ce("div", {
     className: "rounded-2xl border border-slate-200 p-3 bg-slate-50"
@@ -10327,7 +10323,7 @@ const AttendanceBook = ({
     className: "text-sm font-black text-slate-700"
   }, "선생님 메모 (쌓인 전체) · ", selMemos.length, "개"), selMemos.length === 0 ? ce("p", {
     className: "text-xs font-bold text-slate-400"
-  }, "아직 메모가 없어요. [📝 메모 쓰기]로 남겨 보세요.") : selMemos.map(renderMemoItem)))));
+  }, "아직 메모가 없어요. 메모는 출석부 칸 아래 ✎에서 날짜마다 써요.") : selMemos.map(renderMemoItem)))));
 
   // ── 수업 목록 ──
   const lessonList = [...new Set(sessions.map(s => s.id))].map(id => lessons[id]).filter(Boolean).sort((a, b) => (b.at || 0) - (a.at || 0));
@@ -11190,6 +11186,10 @@ function App() {
   const [roomCode, setRoomCode] = useState('');
   const [roomData, setRoomData] = useState(null);
   const [students, setStudents] = useState({});
+  const [scrFeed, setScrFeed] = useState(false);
+  const scrFeedRef = useRef(0);
+  const scrChRef = useRef(null);
+  const scrDataRef = useRef({});
   // 93판: 보드 좋아요(학생별 문서)와 빙고 부른 단어 문서
   const [boardLikes, setBoardLikes] = useState({});
   const [bingoShared, setBingoShared] = useState(null);
@@ -11950,7 +11950,8 @@ function App() {
   const fbIsBoardRoom = !!(roomData && roomData.gameType === 'board');
   const fbBoardQuery = fbIsBoardRoom && fbOwnKey && (viewMode === 'board' || viewMode === 'student' && boardTabOpenedQ !== String(roomData.questionId || '')) ? String(roomData.questionId || '') : '';
   const fbIsBingoRoom = viewMode === 'student' && !!(roomData && roomData.gameType === 'bingo_game');
-  const fbNeedAllStudents = !fbOwnKey ? viewMode !== 'student' : fbIsBoardRoom || fbIsBingoRoom || viewMode === 'board' ? false : viewMode !== 'student' || !!(roomData && roomData.teamMode === 'team');
+  const fbNeedAllStudents0 = !fbOwnKey ? viewMode !== 'student' : fbIsBoardRoom || fbIsBingoRoom || viewMode === 'board' ? false : viewMode !== 'student' || !!(roomData && roomData.teamMode === 'team');
+  const fbNeedAllStudents = viewMode === 'screen' && scrFeed ? false : fbNeedAllStudents0;
   const fbMyStudentKey = viewMode === 'student' && isStudentLoggedIn ? studentNumber.trim() : '';
   useEffect(() => {
     if (!roomCode || roomCode.length < 4) return;
@@ -12068,7 +12069,8 @@ function App() {
     };
   }, [user, roomCode, fbNeedAllStudents, fbOwnKey, fbBoardQuery, fbRetry]);
   // 93판: 보드 좋아요는 학생별 작은 문서에 따로 적어요. 교사 기기는 모두 받고, 학생 기기는 자기 것만 받아요
-  const fbLikesKey = fbIsBoardRoom && roomCode && roomCode.length > 3 ? fbOwnKey ? 'me' : viewMode === 'student' ? '' : 'all' : '';
+  const fbLikesKey0 = fbIsBoardRoom && roomCode && roomCode.length > 3 ? fbOwnKey ? 'me' : viewMode === 'student' ? '' : 'all' : '';
+  const fbLikesKey = viewMode === 'screen' && scrFeed ? '' : fbLikesKey0;
   useEffect(() => {
     if (!fbLikesKey) return;
     const sdk = window.FirebaseSDK;
@@ -12102,6 +12104,113 @@ function App() {
       setBoardLikes(m);
     }, () => {});
   }, [user, roomCode, fbLikesKey, fbOwnKey, fbRetry]);
+  scrDataRef.current = {
+    students,
+    likes: boardLikes
+  };
+  useEffect(() => {
+    if (typeof BroadcastChannel === 'undefined' || !roomCode || roomCode.length < 4 || !(viewMode === 'teacher' || viewMode === 'screen')) return;
+    const room = roomCode.trim().toUpperCase();
+    let ch = null;
+    try {
+      ch = new BroadcastChannel('cp_screen_feed_' + room);
+    } catch (e) {
+      return;
+    }
+    const post = m => {
+      try {
+        ch.postMessage({
+          ...m,
+          room
+        });
+      } catch (e) {}
+    };
+    if (viewMode === 'teacher') {
+      scrChRef.current = post;
+      ch.onmessage = ev => {
+        const d = ev && ev.data || {};
+        if (d.room === room && d.t === 'want') post({
+          t: 'feed',
+          students: scrDataRef.current.students || {},
+          likes: scrDataRef.current.likes || {}
+        });
+      };
+      const bye = () => post({
+        t: 'bye'
+      });
+      window.addEventListener('pagehide', bye);
+      post({
+        t: 'hb'
+      });
+      const hb = setInterval(() => post({
+        t: 'hb'
+      }), 3000);
+      return () => {
+        clearInterval(hb);
+        window.removeEventListener('pagehide', bye);
+        bye();
+        scrChRef.current = null;
+        try {
+          ch.close();
+        } catch (e) {}
+      };
+    }
+    // 송출창: 선생님 화면 소식이 오면 그 기록을 쓰고, 닫혔다는 소식이나 오랫동안 소식이 없으면 다시 스스로 읽어요
+    let last = 0;
+    const off = () => {
+      if (!scrFeedRef.current) return;
+      scrFeedRef.current = 0;
+      setScrFeed(false);
+    };
+    ch.onmessage = ev => {
+      const d = ev && ev.data || {};
+      if (d.room !== room) return;
+      if (d.t === 'bye') {
+        last = 0;
+        off();
+        return;
+      }
+      last = Date['now']();
+      if (d.t === 'feed') {
+        if (d.students && typeof d.students === 'object') setStudents(d.students);
+        if (d.likes && typeof d.likes === 'object') setBoardLikes(d.likes);
+        if (!scrFeedRef.current) {
+          scrFeedRef.current = 1;
+          setScrFeed(true);
+        }
+      } else if (d.t === 'hb' && !scrFeedRef.current) post({
+        t: 'want'
+      });
+    };
+    post({
+      t: 'want'
+    });
+    const chk = setInterval(() => {
+      if (scrFeedRef.current && Date['now']() - last > 70000) off();
+    }, 2000);
+    return () => {
+      clearInterval(chk);
+      scrFeedRef.current = 0;
+      setScrFeed(false);
+      try {
+        ch.close();
+      } catch (e) {}
+    };
+  }, [viewMode, roomCode]);
+  // 선생님 화면: 학생 기록이나 좋아요가 바뀌면 송출창에 바로 넘겨요 (잠깐 모아서 한 번에)
+  const scrSendTmr = useRef(null);
+  useEffect(() => {
+    if (viewMode !== 'teacher' || !scrChRef.current) return;
+    if (scrSendTmr.current) return;
+    scrSendTmr.current = setTimeout(() => {
+      scrSendTmr.current = null;
+      if (scrChRef.current) scrChRef.current({
+        t: 'feed',
+        students: scrDataRef.current.students || {},
+        likes: scrDataRef.current.likes || {}
+      });
+    }, 150);
+  }, [students, boardLikes, viewMode]);
   // 93판: 빙고에서 학생 기기는 방의 부른 단어 문서 하나만 받아요 (자동 칠하기는 그대로)
   const fbBingoQid = fbIsBingoRoom && fbOwnKey && roomCode && roomCode.length > 3 ? String(roomData.questionId) + ':' + (roomData.content && roomData.content.bingoRound || 1) : '';
   useEffect(() => {
